@@ -13,6 +13,7 @@ run twice, because consumers deduplicate.
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -44,11 +45,13 @@ def emit(
     return event
 
 
-async def _consume_event_log(session: AsyncSession, event: Outbox) -> bool:
-    """Append the event to the durable stream log. Returns True if handled now.
+async def _consume_event_log(session: AsyncSession, event: Outbox) -> dict[str, Any] | None:
+    """Append the event to the durable stream log.
 
-    Idempotent: the `processed_events` insert is the dedup claim. If another pass
-    already handled this event, the insert returns nothing and we skip the write.
+    Returns the payload to publish live, or None if this event was already
+    handled. Idempotent: the `processed_events` insert is the dedup claim. If
+    another pass already handled this event, the insert returns nothing and we
+    skip the write.
     """
     claimed = await session.scalar(
         pg_insert(ProcessedEvent)
@@ -57,26 +60,43 @@ async def _consume_event_log(session: AsyncSession, event: Outbox) -> bool:
         .returning(ProcessedEvent.event_id)
     )
     if claimed is None:
-        return False
+        return None
 
-    session.add(
-        StreamEvent(
-            channel="status",
-            type=event.event_type,
-            data={**event.payload, "aggregate_id": str(event.aggregate_id)},
-        )
+    stream_event = StreamEvent(
+        channel="status",
+        type=event.event_type,
+        data={**event.payload, "aggregate_id": str(event.aggregate_id)},
     )
-    return True
+    session.add(stream_event)
+    # Flush to populate `seq`; that value is the SSE event id subscribers resume from.
+    await session.flush()
+    return {"seq": stream_event.seq, "type": stream_event.type, "data": stream_event.data}
 
 
 _CONSUMERS = {CONSUMER_EVENT_LOG: _consume_event_log}
 
 
-async def relay_once(session: AsyncSession, *, limit: int = 100) -> int:
-    """Publish up to `limit` unpublished events. Returns how many were published.
+@dataclass(frozen=True, slots=True)
+class RelayOutcome:
+    """What a relay pass published.
+
+    `payloads` is returned rather than published in-place because live fan-out
+    must happen **after** the transaction commits. Publishing before the commit
+    would tell subscribers about an event that might still roll back — which is
+    exactly the phantom-event failure the outbox exists to prevent.
+    """
+
+    published: int
+    payloads: list[dict[str, Any]]
+
+
+async def relay_once(session: AsyncSession, *, limit: int = 100) -> RelayOutcome:
+    """Publish up to `limit` unpublished events.
 
     `FOR UPDATE SKIP LOCKED` lets several relays run concurrently without
     publishing the same event twice and without blocking each other.
+
+    The caller commits, then publishes `outcome.payloads` to the backplane.
     """
     rows = (
         await session.execute(
@@ -94,23 +114,24 @@ async def relay_once(session: AsyncSession, *, limit: int = 100) -> int:
         )
     ).all()
 
-    published = 0
+    payloads: list[dict[str, Any]] = []
     for row in rows:
         event = await session.get(Outbox, row.id)
         if event is None:  # pragma: no cover - deleted between select and get
             continue
 
         for consume in _CONSUMERS.values():
-            await consume(session, event)
+            payload = await consume(session, event)
+            if payload is not None:
+                payloads.append(payload)
 
         await session.execute(
             update(Outbox)
             .where(Outbox.id == event.id, Outbox.published_at.is_(None))
             .values(published_at=datetime.now(UTC))
         )
-        published += 1
 
-    return published
+    return RelayOutcome(published=len(rows), payloads=payloads)
 
 
 async def pending_count(session: AsyncSession) -> int:

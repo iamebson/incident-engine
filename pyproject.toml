@@ -18,6 +18,9 @@ dependencies = [
     "pydantic-settings>=2.6",
     "structlog>=24.4",
     "httpx>=0.27",
+    # Only needed when REALTIME_BACKPLANE=redis, but the backplane module imports
+    # it lazily, so the dependency is cheap either way.
+    "redis>=5.0",
 ]
 
 [project.optional-dependencies]

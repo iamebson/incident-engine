@@ -85,6 +85,19 @@ class Settings(BaseSettings):
     # How many outbox rows one relay pass publishes.
     outbox_batch_size: int = 100
 
+    # ── Real-time (M4) ───────────────────────────────────────────────────────
+    # "memory" works for a single replica. "redis" is required for more than one,
+    # because an in-process hub cannot fan out to a subscriber connected to a
+    # different process.
+    realtime_backplane: Literal["memory", "redis"] = "memory"
+    # Comment frames keep proxies and load balancers from reaping idle streams.
+    sse_heartbeat_seconds: float = 15.0
+    # How many past events to replay on reconnect (bounded for obvious reasons).
+    sse_replay_limit: int = 500
+    # Per-subscriber buffer. A subscriber slower than this is dropped and told to
+    # resynchronise; it rejoins with Last-Event-ID and replay fills the gap.
+    sse_subscriber_queue_size: int = 256
+
     # CORS: the static frontend is served from a different origin.
     # `NoDecode` stops pydantic-settings from JSON-decoding the raw environment
     # value before our validator sees it, which is what allows the friendlier

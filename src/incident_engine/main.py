@@ -22,6 +22,7 @@ from incident_engine.api.v1.router import api_router
 from incident_engine.config import Settings, get_settings
 from incident_engine.db import dispose_engine, get_session_factory
 from incident_engine.logging_setup import configure_logging
+from incident_engine.realtime import shutdown_backplane
 
 OPENAPI_TAGS = [
     {"name": "ingest", "description": "Probe result ingestion (vantage points post here)."},
@@ -54,6 +55,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await shutdown_backplane()
         await dispose_engine()
         log.info("shutdown.complete")
 

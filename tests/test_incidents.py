@@ -331,19 +331,20 @@ async def test_relay_publishes_to_the_stream_log_exactly_once(client, api_key: s
     await ingest(client, api_key, monitor["id"], vantage="v1", oks=[False] * N)
 
     async with get_session_factory()() as session:
-        published = await relay_once(session, limit=100)
+        outcome = await relay_once(session, limit=100)
         await session.commit()
-    assert published == 1
+    assert outcome.published == 1
+    assert len(outcome.payloads) == 1
     assert await count("stream_events") == 1
     assert await count("processed_events") == 1
 
     # A second pass publishes nothing and duplicates nothing: at-least-once
     # delivery with an idempotent consumer.
     async with get_session_factory()() as session:
-        published_again = await relay_once(session, limit=100)
+        again = await relay_once(session, limit=100)
         await session.commit()
         assert await pending_count(session) == 0
-    assert published_again == 0
+    assert again.published == 0
     assert await count("stream_events") == 1
 
 

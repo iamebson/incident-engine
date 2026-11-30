@@ -77,7 +77,7 @@ def main() -> int:
 
     try:
         # ── 1. PostgreSQL ───────────────────────────────────────────────────
-        print("[1/9] starting embedded PostgreSQL")
+        print("[1/10] starting embedded PostgreSQL")
         import embedded_postgres as ep
 
         server = ep.get_server(workdir / "pgdata", cleanup_mode="delete")
@@ -104,7 +104,7 @@ def main() -> int:
         print(f"  ok   postgres at {admin_dsn.rsplit('/', 1)[0]}")
 
         # ── 2. Migrations ───────────────────────────────────────────────────
-        print("[2/9] alembic upgrade head")
+        print("[2/10] alembic upgrade head")
         result = subprocess.run(
             [sys.executable, "-m", "alembic", "upgrade", "head"],
             cwd=ROOT,
@@ -116,7 +116,7 @@ def main() -> int:
         check("migrations applied", result.returncode == 0, f"exit {result.returncode}")
 
         # ── 3. Partition window ─────────────────────────────────────────────
-        print("[3/9] cli ensure-partitions")
+        print("[3/10] cli ensure-partitions")
         part_log = (workdir / "partitions.txt").open("w", encoding="utf-8")
         result = subprocess.run(
             [sys.executable, "-m", "incident_engine.cli", "ensure-partitions"],
@@ -131,7 +131,7 @@ def main() -> int:
         print(f"       {(workdir / 'partitions.txt').read_text(encoding='utf-8').strip()}")
 
         # ── 4. API key via CLI ──────────────────────────────────────────────
-        print("[4/9] cli create-key")
+        print("[4/10] cli create-key")
         key_file = workdir / "key.txt"
         key_out = key_file.open("w", encoding="utf-8")
         result = subprocess.run(
@@ -149,7 +149,7 @@ def main() -> int:
         auth = {"X-API-Key": api_key}
 
         # ── 5. Server ───────────────────────────────────────────────────────
-        print(f"[5/9] starting uvicorn on :{PORT}")
+        print(f"[5/10] starting uvicorn on :{PORT}")
         api = subprocess.Popen(
             [
                 sys.executable,
@@ -183,7 +183,7 @@ def main() -> int:
             raise RuntimeError("uvicorn never became healthy")
 
         # ── 6. HTTP flow ────────────────────────────────────────────────────
-        print("[6/9] exercising the HTTP API")
+        print("[6/10] exercising the HTTP API")
         status, body = _request(
             "POST",
             "/api/v1/monitors",
@@ -244,7 +244,7 @@ def main() -> int:
         check("openapi docs served", status == 200, str(status))
 
         # ── 7. Worker: the real scheduler → prober → ingest loop ────────────
-        print("[7/9] running one worker batch against the live server")
+        print("[7/10] running one worker batch against the live server")
         status, self_monitor = _request(
             "POST",
             "/api/v1/monitors",
@@ -288,7 +288,7 @@ def main() -> int:
         check("worker stored its own sample", (body or {}).get("total", 0) >= 2, str(body))
 
         # ── 8. Incidents: a failing monitor opens one, end to end ────────────
-        print("[8/9] opening an incident from a failing monitor")
+        print("[8/10] opening an incident from a failing monitor")
         status, _broken = _request(
             "POST",
             "/api/v1/monitors",
@@ -347,8 +347,49 @@ def main() -> int:
         check("public incident is titled", bool(active and active[0].get("title")), str(active))
         check("public overall is down", (public or {}).get("overall_status") == "down", str(public))
 
-        # ── 9. Teardown ─────────────────────────────────────────────────────
-        print("[9/9] tearing down")
+        # ── 9. SSE over real HTTP ───────────────────────────────────────────
+        # The automated suite drives the SSE generator directly, because an ASGI
+        # test transport buffers whole responses and an infinite stream hangs it.
+        # That leaves the HTTP framing untested there, so it is checked here
+        # against a real uvicorn process: headers, framing, and replay.
+        print("[9/10] reading the live stream over HTTP")
+        sse_lines: list[str] = []
+        stream_request = urllib.request.Request(f"{BASE}/api/v1/public/stream")
+        stream_request.add_header("Last-Event-ID", "0")
+        stream_request.add_header("Accept", "text/event-stream")
+        try:
+            with urllib.request.urlopen(stream_request, timeout=15) as stream_response:
+                content_type = stream_response.headers.get("content-type", "")
+                check(
+                    "stream content-type is event-stream",
+                    "text/event-stream" in content_type,
+                    content_type,
+                )
+                # Read just far enough to see one replayed event.
+                for _ in range(16):
+                    raw = stream_response.readline()
+                    if not raw:
+                        break
+                    line = raw.decode("utf-8", "replace").rstrip("\n")
+                    sse_lines.append(line)
+                    if line.startswith("data: "):
+                        break
+        except Exception as error:
+            check("stream readable", False, str(error))
+
+        check(
+            "stream sent a frame id",
+            any(line.startswith("id: ") for line in sse_lines),
+            str(sse_lines),
+        )
+        check(
+            "stream replayed the incident event",
+            any("IncidentOpened" in line for line in sse_lines),
+            str(sse_lines),
+        )
+
+        # ── 10. Teardown ────────────────────────────────────────────────────
+        print("[10/10] tearing down")
         check("no failures recorded", not failures)
 
     except Exception as error:

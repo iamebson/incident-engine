@@ -28,6 +28,7 @@ import structlog
 from incident_engine.config import Settings, get_settings
 from incident_engine.db import get_session_factory
 from incident_engine.logging_setup import configure_logging
+from incident_engine.realtime import get_backplane
 from incident_engine.services.outbox import relay_once
 from incident_engine.worker.prober import probe_monitor
 from incident_engine.worker.scheduling import (
@@ -186,10 +187,18 @@ class Worker:
         are also produced by the HTTP API (manual incidents, timeline updates).
         """
         async with get_session_factory()() as session:
-            published = await relay_once(session, limit=self.settings.outbox_batch_size)
+            outcome = await relay_once(session, limit=self.settings.outbox_batch_size)
             await session.commit()
-        self.stats["published"] += published
-        return published
+
+        # After the commit: a payload that rolled back must never reach a
+        # subscriber, and the sequence number it carries must already exist in
+        # stream_events for replay to be able to resume from it.
+        backplane = get_backplane()
+        for payload in outcome.payloads:
+            await backplane.publish("status", payload)
+
+        self.stats["published"] += outcome.published
+        return outcome.published
 
     async def run_once(self) -> int:
         """Claim and process one batch, then publish pending events."""

@@ -10,11 +10,12 @@ engineering that CRUD apps never touch: event-driven ingestion, idempotency,
 concurrency control, background workers, real-time fan-out, and cloud deployment
 with infrastructure as code.
 
-> **Status: Milestones 0–3 of 11 complete.** Ingestion, storage, monitor CRUD, the
+> **Status: Milestones 0–4 of 11 complete.** Ingestion, storage, monitor CRUD, the
 > public status endpoint, the scheduler/prober pool, incidents with a timeline,
-> multi-vantage quorum, and the transactional outbox are built and tested.
-> Real-time streaming, alerting, and the AWS/Terraform deployment are planned —
-> see [PLAN.md](PLAN.md) for the full architecture and milestone breakdown.
+> multi-vantage quorum, the transactional outbox, and real-time streaming (SSE with
+> resume, WebSocket) are built and tested. Alerting and the AWS/Terraform
+> deployment are planned — see [PLAN.md](PLAN.md) for the full architecture and
+> milestone breakdown.
 
 ---
 
@@ -92,6 +93,7 @@ Arguments for and against the choices that matter are recorded as ADRs in
 - [ADR 0006](docs/adr/0006-probe-failures-are-data.md) — a failed probe is data; only *execution* failures are retried
 - [ADR 0007](docs/adr/0007-multi-vantage-quorum.md) — per-vantage evaluation, aggregated by quorum
 - [ADR 0008](docs/adr/0008-transactional-outbox.md) — the transactional outbox for incident events
+- [ADR 0009](docs/adr/0009-sse-websocket-and-backplane.md) — SSE for the public page, WebSocket for the war room, and the fan-out backplane
 
 ---
 
@@ -202,6 +204,9 @@ Every submitted check is accounted for exactly once:
 | `POST` | `/api/v1/incidents/{id}/acknowledge` | `admin` | Acknowledge |
 | `POST` | `/api/v1/incidents/{id}/resolve` | `admin` | Resolve |
 | `GET` | `/api/v1/public/status` | — | Public status page payload |
+| `GET` | `/api/v1/public/stream` | — | Live SSE stream, resumes via `Last-Event-ID` |
+| `WS` | `/api/v1/ws` | API key | War-room live feed |
+| `GET` | `/api/v1/stream/stats` | — | Fan-out diagnostics |
 | `GET` | `/healthz` | — | Liveness + database readiness |
 
 ---
@@ -277,6 +282,48 @@ publishes it and consumers deduplicate. See
 
 ---
 
+## Real-time
+
+The public page updates without a refresh, and a phone that slept through an
+incident still gets the whole timeline on wake-up.
+
+```bash
+# live, resuming after the last event the client processed
+curl -N -H "Last-Event-ID: 42" http://127.0.0.1:8000/api/v1/public/stream
+```
+
+```
+id: 43
+event: IncidentOpened
+data: {"incident_id":"...","title":"API is down","severity":"critical",...}
+```
+
+```
+retry: 3000
+: keepalive
+```
+
+**Why SSE here and WebSocket there.** The public stream is one-way, anonymous,
+and wants native browser reconnect with `Last-Event-ID` — that is SSE, over plain
+HTTP, with no sticky sessions. The war room is bidirectional and authenticated, so
+it gets a WebSocket. See [ADR 0009](docs/adr/0009-sse-websocket-and-backplane.md).
+
+**No gaps on reconnect.** The stream subscribes to the backplane *before* querying
+the replay log. The other order leaves a window where an event is in neither the
+replay nor the live feed and is silently lost — a bug that only appears under
+load. The cost is a few duplicates, discarded by sequence number.
+
+**A slow client is dropped, not buffered.** Per-subscriber queues are bounded; an
+overflow sends `resync` and closes the stream. That is safe only because replay
+exists: the client reconnects and receives what it missed.
+
+**`REALTIME_BACKPLANE=redis` for more than one replica.** The default in-process
+hub cannot reach a subscriber connected to a different process, and fails
+*silently* when you scale. The abstraction exists from the start so scaling out is
+configuration, not a refactor.
+
+---
+
 ## Testing
 
 ```bash
@@ -334,7 +381,8 @@ docs/adr/          architecture decision records
 | M1 | Ingest, storage, monitors, public status | ✅ |
 | M2 | Scheduler + prober pool (leases, retries, DLQ) | ✅ |
 | M3 | Incidents, multi-vantage quorum, transactional outbox | ✅ |
-| M4 | Real-time: SSE with `Last-Event-ID` replay, WebSocket war room | next |
+| M4 | Real-time: SSE with `Last-Event-ID` replay, WebSocket war room | ✅ |
+| M5 | Alerting + escalation (email/Slack/webhook, dedup) | next |
 | M3 | Detection state machine, incidents, transactional outbox | planned |
 | M4 | Real-time: SSE with `Last-Event-ID` replay, WebSocket war room | planned |
 | M5 | Alerting + escalation (email/Slack/webhook, dedup) | planned |
