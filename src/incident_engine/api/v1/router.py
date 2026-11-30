@@ -1,0 +1,14 @@
+"""v1 router assembly."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter
+
+from incident_engine.api.v1 import checks, monitors, public
+
+api_router = APIRouter(prefix="/api/v1")
+api_router.include_router(checks.router)
+api_router.include_router(monitors.router)
+api_router.include_router(public.router)
+
+__all__ = ["api_router"]

@@ -1,0 +1,81 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "incident-engine"
+version = "0.1.0"
+description = "Real-time collaborative incident & deployment status engine"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "asyncpg>=0.30",
+    "alembic>=1.14",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "structlog>=24.4",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "hatchling>=1.27",
+    # Real PostgreSQL with no Docker requirement. Docker Compose is the
+    # documented default for development; this is the fallback for machines
+    # that cannot run containers, and it is what the test suite uses when
+    # TEST_DATABASE_URL is not set. Bundles actual PostgreSQL binaries.
+    "embedded-postgres>=18.0.0",
+]
+
+[project.scripts]
+incident-engine = "incident_engine.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/incident_engine"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "C4", "SIM", "ASYNC", "RUF"]
+ignore = [
+    "E501",   # line length is enforced by the formatter
+    "B008",   # FastAPI's Depends()/Query() in defaults is the documented idiom
+]
+
+[tool.ruff.lint.per-file-ignores]
+"migrations/versions/*.py" = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+packages = ["incident_engine"]
+mypy_path = "src"
+strict = true
+warn_unreachable = true
+plugins = ["pydantic.mypy"]
+# SQLAlchemy 2.0's Mapped[] annotations are understood natively; no plugin needed.
+
+[[tool.mypy.overrides]]
+module = ["embedded_postgres.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+# Explicit, because the implicit default is deprecated and the semantics matter:
+# an engine created in the session loop must not be reused in a per-test loop.
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra --strict-markers --strict-config"
+markers = [
+    "integration: needs a real PostgreSQL server",
+]

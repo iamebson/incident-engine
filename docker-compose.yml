@@ -1,0 +1,78 @@
+# Local development stack. Mirrors the service boundaries that AWS will split
+# into separate ECS services in M9 (see PLAN.md section 3.4).
+#
+#   docker compose up -d
+#   docker compose logs -f api
+#
+# NOTE: the api service runs migrations on boot only when RUN_MIGRATIONS=1.
+
+name: incident-engine
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: incident
+      POSTGRES_PASSWORD: incident
+      POSTGRES_DB: incident_engine
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U incident -d incident_engine"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    command:
+      # Tuned down for a laptop. Ordering/durability flags are the interesting
+      # part: fsync off is a DEV ONLY trade that speeds the ingest tests a lot.
+      - postgres
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+      - -c
+      - full_page_writes=off
+      - -c
+      - max_connections=100
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    # Optional so a fresh clone works before anyone creates .env (it is
+    # gitignored). Without `required: false`, `docker compose up` fails outright
+    # on a missing env file.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Inside the compose network, reach Postgres by service name.
+      DATABASE_URL: postgresql+asyncpg://incident:incident@postgres:5432/incident_engine
+      REDIS_URL: redis://redis:6379/0
+      RUN_MIGRATIONS: "1"
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    develop:
+      watch:
+        - action: sync
+          path: ./src
+          target: /app/src
+
+volumes:
+  pgdata:

@@ -1,0 +1,20 @@
+# Normalise line endings so the repo behaves identically on Windows, macOS, and
+# CI runners. Without this, Git on Windows rewrites every file with CRLF, which
+# matters here for one specific reason:
+#
+#   docker/entrypoint.sh is executed *inside a Linux container*. A CRLF shebang
+#   ("#!/bin/sh\r") makes the kernel look for an interpreter literally named
+#   "/bin/sh\r" and the container fails to start with "bad interpreter". Forcing
+#   LF on shell scripts prevents a class of bug that only shows up in Docker.
+#
+# *.ps1 keeps CRLF because Windows PowerShell tooling is happiest with it.
+
+* text=auto eol=lf
+
+*.sh   text eol=lf
+*.ps1  text eol=crlf
+
+*.png  binary
+*.jpg  binary
+*.gif  binary
+*.ico  binary

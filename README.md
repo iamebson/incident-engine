@@ -1,0 +1,256 @@
+# Incident Engine
+
+A self-hosted status page and incident command tool: it ingests live health-check
+results from multiple network vantage points, evaluates them through a
+hysteresis-based state machine, and streams status changes to subscribers in real
+time.
+
+Think *lightweight Statuspage + PagerDuty*, built to exercise the parts of backend
+engineering that CRUD apps never touch: event-driven ingestion, idempotency,
+concurrency control, background workers, real-time fan-out, and cloud deployment
+with infrastructure as code.
+
+> **Status: Milestone 1 of 11 complete.** Ingestion, storage, monitor CRUD, and
+> the public status endpoint are built and tested. Incidents, real-time streaming,
+> alerting, and the AWS/Terraform deployment are planned — see
+> [PLAN.md](PLAN.md) for the full architecture and milestone breakdown.
+
+---
+
+## Why this exists
+
+Most portfolio projects are form-driven CRUD. This one is deliberately built
+around the hard parts:
+
+| Problem | What this repo does about it |
+| --- | --- |
+| Webhooks and probes deliver the same result twice | Idempotency keys plus a natural-key unique index, with `ON CONFLICT DO NOTHING` |
+| Two workers see "third consecutive failure" simultaneously | Database-enforced partial unique index decides the winner; only it notifies |
+| A monitor that flaps wakes you up every 30 seconds | Hysteresis (N failures to open, M successes to close) in a pure, exhaustively tested state machine |
+| Probing from the same host as the monitor can't tell "they're down" from "I'm down" | Multi-vantage ingestion with per-vantage time series, ready for quorum evaluation |
+| Time-series tables become unqueryable and unprunable | Declarative monthly partitioning; pruning is `DETACH PARTITION`, not `DELETE` |
+| Naive timestamps silently corrupt a time series | Timezone-aware datetimes are enforced at the schema boundary |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph vantage["Vantage points (free, independent networks)"]
+    GHA["GitHub Actions cron"]
+    CF["Cloudflare Worker cron"]
+    SRV["Server-side scheduler (M2)"]
+  end
+
+  subgraph api["API (FastAPI, async)"]
+    ING["POST /api/v1/checks<br/>batched + idempotent"]
+    MON["Monitors CRUD<br/>+ time series"]
+    PUB["GET /api/v1/public/status"]
+  end
+
+  subgraph detect["Detection (M3)"]
+    ST["State machine<br/>hysteresis"]
+    INC["Incidents + timeline"]
+    OUT["Transactional outbox"]
+  end
+
+  RT["Real-time fan-out<br/>SSE + WebSocket (M4)"]
+  NOTIF["Alerting + escalation (M5)"]
+
+  PG[("PostgreSQL<br/>partitioned time series")]
+  REDIS[("Redis<br/>backplane (M4)")]
+
+  GHA --> ING
+  CF --> ING
+  SRV --> ING
+  ING --> PG
+  MON --> PG
+  PUB --> PG
+  PG --> ST
+  ST --> INC
+  INC --> OUT
+  OUT --> REDIS
+  REDIS --> RT
+  REDIS --> NOTIF
+```
+
+The full design — including the zero-cost deployment topology, the free-tier
+quotas that shaped it, and the AWS mapping — is in [PLAN.md](PLAN.md).
+
+### Design decisions
+
+Arguments for and against the choices that matter are recorded as ADRs in
+[`docs/adr/`](docs/adr/):
+
+- [ADR 0001](docs/adr/0001-record-architecture-decisions.md) — record architecture decisions
+- [ADR 0002](docs/adr/0002-postgres-as-queue-and-idempotency.md) — PostgreSQL as the queue and the source of idempotency
+- [ADR 0003](docs/adr/0003-partitioned-check-results.md) — partition `check_results` monthly, with a DEFAULT safety net
+- [ADR 0004](docs/adr/0004-free-tier-first-aws-lab-second.md) — free-tier hosting first, AWS as a time-boxed lab
+
+---
+
+## Quick start
+
+### Option A — Docker Compose (recommended)
+
+```bash
+cp .env.example .env
+make install          # creates .venv and installs the package + dev extras
+make up               # postgres + redis
+make migrate          # apply migrations
+make partitions       # create the rolling monthly partition window
+make key name=local   # prints an API key once — save it
+make dev              # http://127.0.0.1:8000/docs
+```
+
+### Option B — no Docker
+
+The test suite and the CLI work without Docker by using `embedded-postgres`,
+which ships real PostgreSQL binaries as a wheel.
+
+```powershell
+# Windows / PowerShell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -e ".[dev]"
+.\.venv\Scripts\python -m alembic upgrade head
+.\.venv\Scripts\python -m incident_engine.cli ensure-partitions
+.\.venv\Scripts\python -m incident_engine.cli create-key --name local
+.\.venv\Scripts\python -m uvicorn incident_engine.main:app --reload
+```
+
+Requires a reachable PostgreSQL for the running app; `DATABASE_URL` in `.env`
+points at it. (For a throwaway server, see `tests/conftest.py`, which starts one
+programmatically.)
+
+---
+
+## Using the API
+
+Mint a key and export it:
+
+```bash
+export IE_KEY="ie_..."    # from `make key`
+```
+
+**Create a monitor**
+
+```bash
+curl -sX POST http://127.0.0.1:8000/api/v1/monitors \
+  -H "X-API-Key: $IE_KEY" -H 'Content-Type: application/json' \
+  -d '{"name":"Public API","url":"https://example.com/health","interval_seconds":60}'
+```
+
+**Submit a batch of probe results** (this is what a vantage point does)
+
+```bash
+curl -sX POST http://127.0.0.1:8000/api/v1/checks \
+  -H "X-API-Key: $IE_KEY" -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: gha-run-4812-attempt-1" \
+  -d '{"checks":[{
+        "monitor_id":"<uuid>",
+        "vantage":"gha-runner",
+        "checked_at":"2026-11-30T09:00:00Z",
+        "ok":true,
+        "status_code":200,
+        "latency_ms":142
+      }]}'
+```
+
+```json
+{"accepted": 1, "duplicates": 0, "rejected": [], "replayed": false}
+```
+
+Every submitted check is accounted for exactly once:
+`accepted + duplicates + rejected == checks submitted`.
+
+**Read the contract** — interactive OpenAPI docs at `/docs`, raw spec at
+`/openapi.json`.
+
+### Endpoints
+
+| Method | Path | Scope | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/checks` | `ingest` | Batched, idempotent probe ingestion |
+| `GET` | `/api/v1/checks/count` | `read` | Diagnostics |
+| `POST` | `/api/v1/monitors` | `admin` | Create a monitor |
+| `GET` | `/api/v1/monitors` | `read` | List monitors with state |
+| `GET/PATCH/DELETE` | `/api/v1/monitors/{id}` | `read`/`admin` | Read, update, soft-delete |
+| `GET` | `/api/v1/monitors/{id}/state` | `read` | Current evaluation state |
+| `GET` | `/api/v1/monitors/{id}/series` | `read` | Bucketed uptime/latency series |
+| `GET` | `/api/v1/monitors/{id}/uptime` | `read` | Rolling uptime percentage |
+| `GET` | `/api/v1/monitors/{id}/checks` | `read` | Recent raw samples |
+| `GET` | `/api/v1/public/status` | — | Public status page payload |
+| `GET` | `/healthz` | — | Liveness + database readiness |
+
+---
+
+## Testing
+
+```bash
+make test          # or: python -m pytest
+```
+
+Two tiers, by design:
+
+- **Unit** — partition month arithmetic, the detection state machine, key hashing,
+  configuration guardrails. No database, sub-second, always runs.
+- **Integration** — real PostgreSQL: migrations, partition routing, `ON CONFLICT`
+  semantics, auth, scopes, aggregation. Uses `TEST_DATABASE_URL` if set, otherwise
+  starts an embedded PostgreSQL server.
+
+SQLite would happily accept most of these queries while testing nothing that
+ships — partitioning, `date_bin`, `percentile_cont`, and `ON CONFLICT` inference
+on a partitioned table are all PostgreSQL-specific, so the tests use PostgreSQL.
+
+```bash
+make lint          # ruff
+make typecheck     # mypy --strict
+make check         # all three
+```
+
+---
+
+## Project layout
+
+```
+src/incident_engine/
+  main.py          FastAPI app factory, middleware, /healthz
+  config.py        Settings (12-factor, fails closed in production)
+  db.py            Async engine/session wiring
+  models.py        SQLAlchemy models, incl. the partitioned time series
+  schemas.py       Pydantic HTTP contract
+  detection.py     Pure state machine — no I/O
+  partitions.py    Monthly partition math and maintenance
+  security.py      API-key minting and keyed hashing
+  deps.py          Auth dependency + scope enforcement
+  cli.py           create-key, ensure-partitions, whoami
+  api/v1/          checks, monitors, public routers
+migrations/        Alembic (async)
+tests/             unit + integration tiers
+docs/adr/          architecture decision records
+```
+
+---
+
+## Roadmap
+
+| Milestone | Scope | State |
+| --- | --- | --- |
+| M0 | Repo scaffold, tooling, CI, ADRs | ✅ |
+| M1 | Ingest, storage, monitors, public status | ✅ |
+| M2 | Scheduler + prober pool (leases, retries, DLQ) | next |
+| M3 | Detection state machine, incidents, transactional outbox | planned |
+| M4 | Real-time: SSE with `Last-Event-ID` replay, WebSocket war room | planned |
+| M5 | Alerting + escalation (email/Slack/webhook, dedup) | planned |
+| M6 | Frontend: status page + war room | planned |
+| M7 | GitHub Actions deploy correlation | planned |
+| M8 | Zero-cost public deployment + hardening | planned |
+| M9 | AWS deployment with Terraform, LocalStack, cost guardrails | planned |
+| M10 | Portfolio packaging | planned |
+
+See [PLAN.md](PLAN.md) for acceptance criteria per milestone.
+
+## License
+
+MIT

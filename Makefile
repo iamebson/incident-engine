@@ -1,0 +1,88 @@
+# Incident Engine — developer entrypoints.
+#
+# Windows users without `make`: use ./scripts/dev.ps1 with the same verbs.
+#   .\scripts\dev.ps1 test
+
+PY ?= python
+VENV := .venv
+BIN := $(VENV)/bin
+ifeq ($(OS),Windows_NT)
+	BIN := $(VENV)/Scripts
+endif
+PYTHON := $(BIN)/python
+
+.DEFAULT_GOAL := help
+
+.PHONY: help
+help: ## Show this help
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
+		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
+
+$(PYTHON):
+	$(PY) -m venv $(VENV)
+	$(PYTHON) -m pip install --upgrade pip
+
+.PHONY: install
+install: $(PYTHON) ## Create the venv and install the package with dev extras
+	$(PYTHON) -m pip install -e ".[dev]"
+
+.PHONY: up
+up: ## Start Postgres + Redis via docker compose
+	docker compose up -d postgres redis
+
+.PHONY: down
+down: ## Stop the local stack (keeps the data volume)
+	docker compose down
+
+.PHONY: nuke
+nuke: ## Stop the local stack AND delete the data volume
+	docker compose down -v
+
+.PHONY: dev
+dev: ## Run the API with autoreload against the local stack
+	$(PYTHON) -m uvicorn incident_engine.main:app --reload --port 8000
+
+.PHONY: migrate
+migrate: ## Apply migrations up to head
+	$(PYTHON) -m alembic upgrade head
+
+.PHONY: migrate-down
+migrate-down: ## Roll back one migration
+	$(PYTHON) -m alembic downgrade -1
+
+.PHONY: revision
+revision: ## Autogenerate a migration: make revision m="add x"
+	$(PYTHON) -m alembic revision --autogenerate -m "$(m)"
+
+.PHONY: partitions
+partitions: ## Ensure the rolling check_results partition window exists
+	$(PYTHON) -m incident_engine.cli ensure-partitions
+
+.PHONY: key
+key: ## Mint an API key: make key name=local-dev
+	$(PYTHON) -m incident_engine.cli create-key --name "$(or $(name),local-dev)"
+
+.PHONY: test
+test: ## Run the test suite
+	$(PYTHON) -m pytest
+
+.PHONY: lint
+lint: ## Ruff lint
+	$(PYTHON) -m ruff check src tests migrations scripts
+
+.PHONY: fmt
+fmt: ## Ruff format + autofix
+	$(PYTHON) -m ruff format src tests migrations scripts
+	$(PYTHON) -m ruff check --fix src tests migrations scripts
+
+.PHONY: typecheck
+typecheck: ## Mypy (strict)
+	$(PYTHON) -m mypy
+
+.PHONY: check
+check: lint typecheck test ## Everything CI runs
+
+.PHONY: clean
+clean: ## Remove caches and build artifacts
+	rm -rf .pytest_cache .ruff_cache .mypy_cache htmlcov .coverage dist build
+	find . -type d -name __pycache__ -prune -exec rm -rf {} +
