@@ -1,4 +1,4 @@
-﻿# Incident Engine - PowerShell developer entrypoints.
+# Incident Engine - PowerShell developer entrypoints.
 #
 # The Makefile is the canonical interface (CI, Linux, recruiters). This is the
 # Windows equivalent, for machines without `make`.
@@ -13,7 +13,8 @@ param(
     [ValidateSet('help', 'install', 'up', 'down', 'dev', 'worker', 'probe-once',
         'dead-letters', 'migrate', 'migrate-down',
         'partitions', 'key', 'test', 'test-unit', 'test-integration', 'lint',
-        'fmt', 'typecheck', 'check', 'smoke', 'clean')]
+        'fmt', 'typecheck', 'check', 'smoke', 'clean',
+        'web-install', 'web-dev', 'web-test', 'web-build', 'check-web')]
     [string]$Task = 'help',
 
     # Used by: key -Name <label>
@@ -33,6 +34,24 @@ function Invoke-Python {
         throw 'No .venv found. Run: .\scripts\dev.ps1 install'
     }
     & $python @Arguments
+}
+
+function Invoke-Npm {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
+    $web = Join-Path $root 'web'
+    if (-not (Test-Path (Join-Path $web 'node_modules'))) {
+        throw 'web/node_modules is missing. Run: .\scripts\dev.ps1 web-install'
+    }
+    Push-Location $web
+    try {
+        cmd /c "npm $($Arguments -join ' ')"
+        if ($LASTEXITCODE -ne 0) {
+            throw "npm $($Arguments -join ' ') failed with exit code $LASTEXITCODE"
+        }
+    }
+    finally {
+        Pop-Location
+    }
 }
 
 switch ($Task) {
@@ -60,7 +79,12 @@ switch ($Task) {
             @('typecheck',          'Mypy --strict'),
             @('check',              'lint + typecheck + test'),
             @('smoke',              'End-to-end smoke test (real server + Postgres)'),
-            @('clean',              'Remove caches and build artifacts')
+            @('clean',              'Remove caches and build artifacts'),
+            @('web-install',        'Install frontend dependencies'),
+            @('web-dev',            'Frontend dev server on :5173 (proxies /api)'),
+            @('web-test',           'Frontend tests (vitest)'),
+            @('web-build',          'Build web/dist, which FastAPI serves at /'),
+            @('check-web',          'Frontend typecheck + tests + build')
         )
         foreach ($t in $tasks) {
             Write-Host ("  {0,-18} {1}" -f $t[0], $t[1])
@@ -100,6 +124,17 @@ switch ($Task) {
         Invoke-Python -m ruff check src tests migrations scripts
         Invoke-Python -m mypy
         Invoke-Python -m pytest -q
+    }
+
+    'web-install' { Invoke-Npm install }
+    'web-dev'     { Invoke-Npm run dev }
+    'web-test'    { Invoke-Npm test }
+    'web-build'   { Invoke-Npm run build }
+
+    'check-web' {
+        Invoke-Npm run typecheck
+        Invoke-Npm test
+        Invoke-Npm run build
     }
 
     'clean' {

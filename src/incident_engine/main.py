@@ -21,6 +21,7 @@ from incident_engine import __version__
 from incident_engine.api.v1.router import api_router
 from incident_engine.config import Settings, get_settings
 from incident_engine.db import dispose_engine, get_session_factory
+from incident_engine.frontend import find_frontend_dir, mount_frontend
 from incident_engine.logging_setup import configure_logging
 from incident_engine.realtime import shutdown_backplane
 
@@ -124,6 +125,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status_code=status.HTTP_200_OK,
             content={"status": "ok", "database": "ok", "version": __version__},
         )
+
+    # LAST, deliberately. The SPA fallback is a catch-all route, and Starlette
+    # matches in registration order — mounting it before `/healthz` made the health
+    # check answer 404, which the smoke test caught. Skipped when `web/dist` is
+    # absent so the API runs on its own.
+    frontend = find_frontend_dir(resolved.frontend_dir)
+    if frontend is not None:
+        mount_frontend(app, frontend)
 
     return app
 

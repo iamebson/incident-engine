@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#0b0f14" />
+    <meta
+      name="description"
+      content="Live operational status, uptime history, and incident timeline for Incident Engine."
+    />
+    <title>Incident Engine — Status</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>
+      This status page needs JavaScript for live updates. The underlying data is public at
+      <code>/api/v1/public/status</code>.
+    </noscript>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

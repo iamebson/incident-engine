@@ -10,12 +10,13 @@ engineering that CRUD apps never touch: event-driven ingestion, idempotency,
 concurrency control, background workers, real-time fan-out, and cloud deployment
 with infrastructure as code.
 
-> **Status: Milestones 0–5 of 11 complete.** Ingestion, storage, monitor CRUD, the
+> **Status: Milestones 0–6 of 11 complete.** Ingestion, storage, monitor CRUD, the
 > public status endpoint, the scheduler/prober pool, incidents with a timeline,
 > multi-vantage quorum, the transactional outbox, real-time streaming (SSE with
-> resume, WebSocket), and alerting with multi-step escalation are built and tested.
-> The frontend and the AWS/Terraform deployment are planned — see
-> [PLAN.md](PLAN.md) for the full architecture and milestone breakdown.
+> resume, WebSocket), alerting with multi-step escalation, and the frontend — a
+> live public status page, a war room, and an admin console — are built and tested.
+> The AWS/Terraform deployment is planned — see [PLAN.md](PLAN.md) for the full
+> architecture and milestone breakdown.
 
 ---
 
@@ -95,6 +96,7 @@ Arguments for and against the choices that matter are recorded as ADRs in
 - [ADR 0008](docs/adr/0008-transactional-outbox.md) — the transactional outbox for incident events
 - [ADR 0009](docs/adr/0009-sse-websocket-and-backplane.md) — SSE for the public page, WebSocket for the war room, and the fan-out backplane
 - [ADR 0010](docs/adr/0010-escalation-as-data.md) — escalation is data, not timers; claim before you send
+- [ADR 0011](docs/adr/0011-frontend-vite-and-serving.md) — Vite + React, hash routing, and serving the bundle from FastAPI
 
 ---
 
@@ -205,6 +207,8 @@ Every submitted check is accounted for exactly once:
 | `POST` | `/api/v1/incidents/{id}/acknowledge` | `admin` | Acknowledge |
 | `POST` | `/api/v1/incidents/{id}/resolve` | `admin` | Resolve |
 | `GET` | `/api/v1/public/status` | — | Public status page payload |
+| `GET` | `/api/v1/public/incidents` | — | Public incident history with public updates |
+| `GET` | `/api/v1/public/monitors/{id}/uptime` | — | Per-day uptime series (up to 90 days) |
 | `GET` | `/api/v1/public/stream` | — | Live SSE stream, resumes via `Last-Event-ID` |
 | `WS` | `/api/v1/ws` | API key | War-room live feed |
 | `GET` | `/api/v1/stream/stats` | — | Fan-out diagnostics |
@@ -338,6 +342,59 @@ configuration, not a refactor.
 
 ---
 
+## Frontend
+
+Three surfaces, one small bundle (81 kB gzipped JS, 3.7 kB gzipped CSS), no UI
+framework.
+
+| Route | Who it is for | What it does |
+| --- | --- | --- |
+| `#/` | Anyone | Public status page: headline status, per-component uptime bars, active and past incidents with their public timelines |
+| `#/war-room` | On-call engineers | Live incident list, per-incident timeline, post updates, acknowledge, resolve, declare an incident |
+| `#/admin` | Operators | Monitor CRUD, alert channels, escalation policies, the delivery ledger |
+
+```bash
+make web-install     # once
+make web-dev         # http://127.0.0.1:5173, proxying /api to :8000
+
+# or build it and let the API serve it
+make web-build       # -> web/dist
+make dev             # http://127.0.0.1:8000 — API and page, one origin
+```
+
+**The API serves the bundle.** `web/dist` is mounted at `/` when it exists and
+skipped when it does not, so the API still runs on its own — a worker image, a
+curl-only environment, or CI. In production there is one process to deploy and no
+CORS to configure. See [ADR 0011](docs/adr/0011-frontend-vite-and-serving.md).
+
+**Only `/` and real files are served — every other path is a 404.** Because the
+router is hash-based, there is nothing to rewrite on the server, and a blanket
+`index.html` fallback would answer every typo with a `200`. That is not
+hypothetical: with an early catch-all, this project's own monitor pointing at a
+deliberately broken URL started reporting *up*, because the SPA cheerfully served
+it a page. The smoke test caught it.
+
+**Live updates refetch, they do not patch.** An SSE event (public page) or a
+WebSocket frame (war room) is a signal that something changed, not the new state;
+the page re-queries the API and renders what it says. Two events racing then cannot
+leave the page disagreeing with the server. Refreshes are debounced, so a burst
+costs one request.
+
+**`EventSource` is the resume protocol.** The browser reconnects by itself and
+replays `Last-Event-ID`, which is exactly what the server implements. The war-room
+socket adds backoff, a keepalive ping, and — importantly — stops retrying when the
+key is rejected (1008) instead of hammering the API with a bad credential.
+
+**A day with no samples is hatched, not green.** Uptime bars distinguish "no data"
+from "no outage"; the page does not claim uptime it cannot evidence.
+
+**The API key lives in `sessionStorage`.** It dies with the tab. That is not a
+security boundary — any script on the origin can read it — and the honest fix is a
+short-lived ticket, recorded as the weakest point in
+[ADR 0009](docs/adr/0009-sse-websocket-and-backplane.md).
+
+---
+
 ## Alerting and escalation
 
 When an incident opens, the matching escalation policy is materialised into
@@ -398,6 +455,8 @@ the deployment it targets.
 
 ```bash
 make test          # or: python -m pytest
+make check         # ruff + mypy + pytest
+make check-web     # frontend typecheck + tests + production build
 ```
 
 Two tiers, by design:
@@ -426,6 +485,7 @@ make check         # all three
 ```
 src/incident_engine/
   main.py          FastAPI app factory, middleware, /healthz
+  frontend.py      Serves web/dist at /, with SPA fallback
   config.py        Settings (12-factor, fails closed in production)
   db.py            Async engine/session wiring
   models.py        SQLAlchemy models, incl. the partitioned time series
@@ -442,6 +502,12 @@ src/incident_engine/
   worker/          prober, scheduling, runner
   realtime/        backplane abstraction (in-process and Redis)
   alerts/          per-provider adapters (Slack, Discord, webhook, email)
+web/
+  src/pages/       PublicStatusPage, WarRoomPage, AdminPage
+  src/api/         Typed client; types mirror schemas.py by hand
+  src/realtime/    usePublicStream (SSE), useWarRoom (WebSocket)
+  src/components/  Design-system primitives, incl. the uptime bar chart
+  src/lib/         Router, formatters, useAsync, status vocabulary
 migrations/        Alembic (async)
 tests/             unit + integration tiers
 docs/adr/          architecture decision records
@@ -459,8 +525,8 @@ docs/adr/          architecture decision records
 | M3 | Incidents, multi-vantage quorum, transactional outbox | ✅ |
 | M4 | Real-time: SSE with `Last-Event-ID` replay, WebSocket war room | ✅ |
 | M5 | Alerting + escalation (Slack/Discord/webhook/email, dedup, retries) | ✅ |
-| M6 | Frontend: status page + war room | next |
-| M7 | GitHub Actions deploy correlation | planned |
+| M6 | Frontend: status page + war room | ✅ |
+| M7 | GitHub Actions deploy correlation | next |
 | M8 | Zero-cost public deployment + hardening | planned |
 | M9 | AWS deployment with Terraform, LocalStack, cost guardrails | planned |
 | M10 | Portfolio packaging | planned |

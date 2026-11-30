@@ -94,7 +94,37 @@ typecheck: ## Mypy (strict)
 .PHONY: check
 check: lint typecheck test ## Everything CI runs
 
+# ── frontend ─────────────────────────────────────────────────────────────────
+# npm, not pnpm: the frontend is a standalone Vite app with no workspace, so the
+# tool that ships with Node is one less thing to install.
+
+NPM ?= npm
+WEB := web
+
+.PHONY: web-install
+web-install: ## Install frontend dependencies
+	cd $(WEB) && $(NPM) install
+
+.PHONY: web-dev
+web-dev: ## Run the frontend dev server on :5173 (proxies /api to :8000)
+	cd $(WEB) && $(NPM) run dev
+
+.PHONY: web-test
+web-test: ## Frontend tests (vitest)
+	cd $(WEB) && $(NPM) test
+
+.PHONY: web-build
+web-build: ## Build the frontend into web/dist, which FastAPI then serves at /
+	cd $(WEB) && $(NPM) run build
+
+.PHONY: check-web
+check-web: ## Frontend typecheck + tests + build
+	cd $(WEB) && $(NPM) run typecheck
+	cd $(WEB) && $(NPM) test
+	cd $(WEB) && $(NPM) run build
+
 .PHONY: clean
 clean: ## Remove caches and build artifacts
 	rm -rf .pytest_cache .ruff_cache .mypy_cache htmlcov .coverage dist build
+	rm -rf $(WEB)/dist $(WEB)/node_modules/.vite
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +

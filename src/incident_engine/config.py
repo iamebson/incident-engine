@@ -110,13 +110,20 @@ class Settings(BaseSettings):
     alert_backoff_seconds: float = 5.0
     alert_backoff_cap_seconds: float = 300.0
 
-    # CORS: the static frontend is served from a different origin.
+    # CORS: only needed when the frontend is developed on its own origin
+    # (`npm run dev`, port 5173). In production FastAPI serves the built bundle
+    # itself, so the browser sees one origin and no preflight is involved.
     # `NoDecode` stops pydantic-settings from JSON-decoding the raw environment
     # value before our validator sees it, which is what allows the friendlier
     # `CORS_ORIGINS=https://a.com,https://b.com` form.
     cors_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:5173"]
     )
+
+    # Built frontend to serve at `/`. Left unset, the app looks for `web/dist`
+    # next to the checkout and serves nothing when it is absent — so a bare
+    # container without a frontend build still starts and serves the API.
+    frontend_dir: str | None = None
 
     @field_validator("cors_origins", mode="before")
     @classmethod

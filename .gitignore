@@ -22,6 +22,14 @@ htmlcov/
 .pgdata/
 *.log
 
+# ---- Node / frontend ----
+node_modules/
+web/dist/
+*.tsbuildinfo
+npm-debug.log*
+playwright-report/
+test-results/
+
 # ---- Editors / OS ----
 .idea/
 .vscode/

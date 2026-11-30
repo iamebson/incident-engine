@@ -70,6 +70,34 @@ jobs:
           tests/test_security.py tests/test_config.py
           -q
 
+  frontend:
+    name: Frontend (typecheck, test, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck (strict)
+        run: npm run typecheck
+
+      - name: Tests
+        run: npm test
+
+      # A build that only works on the machine it was written on is not a build.
+      - name: Production build
+        run: npm run build
+
   integration:
     name: Integration tests (PostgreSQL)
     runs-on: ubuntu-latest

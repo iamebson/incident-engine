@@ -103,7 +103,7 @@ def main() -> int:
 
     try:
         # ── 1. PostgreSQL ───────────────────────────────────────────────────
-        print("[1/11] starting embedded PostgreSQL")
+        print("[1/12] starting embedded PostgreSQL")
         import embedded_postgres as ep
 
         server = ep.get_server(workdir / "pgdata", cleanup_mode="delete")
@@ -130,7 +130,7 @@ def main() -> int:
         print(f"  ok   postgres at {admin_dsn.rsplit('/', 1)[0]}")
 
         # ── 2. Migrations ───────────────────────────────────────────────────
-        print("[2/11] alembic upgrade head")
+        print("[2/12] alembic upgrade head")
         result = subprocess.run(
             [sys.executable, "-m", "alembic", "upgrade", "head"],
             cwd=ROOT,
@@ -142,7 +142,7 @@ def main() -> int:
         check("migrations applied", result.returncode == 0, f"exit {result.returncode}")
 
         # ── 3. Partition window ─────────────────────────────────────────────
-        print("[3/11] cli ensure-partitions")
+        print("[3/12] cli ensure-partitions")
         part_log = (workdir / "partitions.txt").open("w", encoding="utf-8")
         result = subprocess.run(
             [sys.executable, "-m", "incident_engine.cli", "ensure-partitions"],
@@ -157,7 +157,7 @@ def main() -> int:
         print(f"       {(workdir / 'partitions.txt').read_text(encoding='utf-8').strip()}")
 
         # ── 4. API key via CLI ──────────────────────────────────────────────
-        print("[4/11] cli create-key")
+        print("[4/12] cli create-key")
         key_file = workdir / "key.txt"
         key_out = key_file.open("w", encoding="utf-8")
         result = subprocess.run(
@@ -175,7 +175,7 @@ def main() -> int:
         auth = {"X-API-Key": api_key}
 
         # ── 5. Server ───────────────────────────────────────────────────────
-        print(f"[5/11] starting uvicorn on :{PORT}")
+        print(f"[5/12] starting uvicorn on :{PORT}")
         api = subprocess.Popen(
             [
                 sys.executable,
@@ -209,7 +209,7 @@ def main() -> int:
             raise RuntimeError("uvicorn never became healthy")
 
         # ── 6. HTTP flow ────────────────────────────────────────────────────
-        print("[6/11] exercising the HTTP API")
+        print("[6/12] exercising the HTTP API")
         status, body = _request(
             "POST",
             "/api/v1/monitors",
@@ -270,7 +270,7 @@ def main() -> int:
         check("openapi docs served", status == 200, str(status))
 
         # ── 7. Worker: the real scheduler → prober → ingest loop ────────────
-        print("[7/11] running one worker batch against the live server")
+        print("[7/12] running one worker batch against the live server")
         status, self_monitor = _request(
             "POST",
             "/api/v1/monitors",
@@ -314,7 +314,7 @@ def main() -> int:
         check("worker stored its own sample", (body or {}).get("total", 0) >= 2, str(body))
 
         # ── 8. Incidents: a failing monitor opens one, end to end ────────────
-        print("[8/11] opening an incident from a failing monitor")
+        print("[8/12] opening an incident from a failing monitor")
         status, _broken = _request(
             "POST",
             "/api/v1/monitors",
@@ -377,7 +377,7 @@ def main() -> int:
         # The pytest suite fakes the transport (MockTransport). This drives the
         # whole path over a real socket with a real signature, which is the part
         # a fake cannot prove.
-        print("[9/11] paging a real HTTP receiver")
+        print("[9/12] paging a real HTTP receiver")
         secret = "smoke-secret"
         receiver = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Receiver)
         threading.Thread(target=receiver.serve_forever, daemon=True).start()
@@ -528,7 +528,7 @@ def main() -> int:
         # test transport buffers whole responses and an infinite stream hangs it.
         # That leaves the HTTP framing untested there, so it is checked here
         # against a real uvicorn process: headers, framing, and replay.
-        print("[10/11] reading the live stream over HTTP")
+        print("[10/12] reading the live stream over HTTP")
         sse_lines: list[str] = []
         stream_request = urllib.request.Request(f"{BASE}/api/v1/public/stream")
         stream_request.add_header("Last-Event-ID", "0")
@@ -564,8 +564,38 @@ def main() -> int:
             str(sse_lines),
         )
 
+        # ── 11. The built frontend ──────────────────────────────────────────
+        # FastAPI serves web/dist when it exists, so the single free-tier service
+        # is both the API and the status page. Skipped, not failed, when the
+        # bundle was never built: the API must run without a frontend.
+        bundle = ROOT / "web" / "dist" / "index.html"
+        if bundle.is_file():
+            print("[11/12] serving the built frontend")
+            status, page = _request("GET", "/")
+            check("frontend served at /", status == 200, str(status))
+            check(
+                "served page is the SPA shell",
+                isinstance(page, str) and 'id="root"' in page,
+                str(page)[:120],
+            )
+
+            status, body = _request("GET", "/api/v1/definitely-not-a-route")
+            check("unknown API path -> 404", status == 404, str(status))
+            check(
+                "unknown API path is JSON, not the SPA",
+                isinstance(body, dict),
+                str(body)[:120],
+            )
+
+            # No blanket SPA fallback: an unknown page path must not answer 200,
+            # or a probe pointed at a wrong URL would look healthy.
+            status, _ = _request("GET", "/not-a-real-page")
+            check("unknown page path -> 404", status == 404, str(status))
+        else:
+            print("[11/12] web/dist not built; skipping the frontend check")
+
         # ── 10. Teardown ────────────────────────────────────────────────────
-        print("[11/11] tearing down")
+        print("[12/12] tearing down")
         check("no failures recorded", not failures)
 
     except Exception as error:

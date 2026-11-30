@@ -8,7 +8,7 @@ at the boundary as a 422 now.
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
@@ -353,6 +353,46 @@ class PublicIncident(BaseModel):
     opened_at: datetime
     resolved_at: datetime | None
     monitor_name: str | None
+
+
+class PublicIncidentUpdate(BaseModel):
+    """A timeline entry that was posted publicly.
+
+    `author` is deliberately absent: it carries an internal key prefix, and a
+    status page has no business publishing which key wrote an update.
+    """
+
+    id: int
+    status: str
+    body: str
+    created_at: datetime
+
+
+class PublicIncidentDetail(PublicIncident):
+    updates: list[PublicIncidentUpdate] = Field(default_factory=list)
+
+
+class PublicUptimeDay(BaseModel):
+    """One bar on the status page. `uptime_pct` is null for a day with no data.
+
+    Null is not the same as 100%: a day before a monitor existed, or one where the
+    only vantage was offline, has no evidence. Rendering it as full green would be
+    the same lie as rendering it as red.
+    """
+
+    date: date
+    total: int
+    ok_count: int
+    uptime_pct: float | None
+
+
+class PublicUptimeOut(BaseModel):
+    monitor_id: uuid.UUID
+    days: int
+    window_start: date
+    window_end: date
+    uptime_pct: float | None
+    series: list[PublicUptimeDay]
 
 
 # ─────────────────────────────── alerting ───────────────────────────────
