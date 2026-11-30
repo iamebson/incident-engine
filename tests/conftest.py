@@ -82,10 +82,16 @@ def test_database_url() -> Iterator[str]:
     else:
         try:
             import embedded_postgres as ep
-        except ImportError:  # pragma: no cover - environment dependent
-            pytest.skip(
-                "no PostgreSQL available: set TEST_DATABASE_URL or `pip install embedded-postgres`"
+        except ImportError:
+            message = (
+                "no PostgreSQL available: set TEST_DATABASE_URL, or install the "
+                'no-Docker fallback with `pip install -e ".[dev,pg]"`'
             )
+            # Never let CI pass while silently skipping the tier that actually
+            # tests the database. A vacuous green build is worse than a red one.
+            if os.environ.get("CI"):
+                pytest.fail(f"CI build has no database — {message}")
+            pytest.skip(message)
         cleanup_dir = tempfile.mkdtemp(prefix="incident-engine-pg-")
         server = ep.get_server(Path(cleanup_dir) / "pgdata", cleanup_mode="delete")
         server.ensure_postgres_running()

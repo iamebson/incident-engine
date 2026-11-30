@@ -112,12 +112,16 @@ which ships real PostgreSQL binaries as a wheel.
 ```powershell
 # Windows / PowerShell
 python -m venv .venv
-.\.venv\Scripts\python -m pip install -e ".[dev]"
+.\.venv\Scripts\python -m pip install -e ".[dev,pg]"
 .\.venv\Scripts\python -m alembic upgrade head
 .\.venv\Scripts\python -m incident_engine.cli ensure-partitions
 .\.venv\Scripts\python -m incident_engine.cli create-key --name local
 .\.venv\Scripts\python -m uvicorn incident_engine.main:app --reload
 ```
+
+The `pg` extra is what makes this work without Docker: it ships real PostgreSQL
+binaries. CI installs only `.[dev]` and gets PostgreSQL from a service container
+instead, so a missing wheel can never break the lint job.
 
 Requires a reachable PostgreSQL for the running app; `DATABASE_URL` in `.env`
 points at it. (For a throwaway server, see `tests/conftest.py`, which starts one
@@ -197,7 +201,8 @@ Two tiers, by design:
   configuration guardrails. No database, sub-second, always runs.
 - **Integration** — real PostgreSQL: migrations, partition routing, `ON CONFLICT`
   semantics, auth, scopes, aggregation. Uses `TEST_DATABASE_URL` if set, otherwise
-  starts an embedded PostgreSQL server.
+  starts an embedded PostgreSQL server (needs the `pg` extra). Under CI a missing
+  database is a hard failure, never a silent skip.
 
 SQLite would happily accept most of these queries while testing nothing that
 ships — partitioning, `date_bin`, `percentile_cont`, and `ON CONFLICT` inference

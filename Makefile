@@ -23,8 +23,8 @@ $(PYTHON):
 	$(PYTHON) -m pip install --upgrade pip
 
 .PHONY: install
-install: $(PYTHON) ## Create the venv and install the package with dev extras
-	$(PYTHON) -m pip install -e ".[dev]"
+install: $(PYTHON) ## Create the venv and install the package with dev + no-Docker extras
+	$(PYTHON) -m pip install -e ".[dev,pg]"
 
 .PHONY: up
 up: ## Start Postgres + Redis via docker compose

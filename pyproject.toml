@@ -31,12 +31,14 @@ dev = [
     "ruff==0.17.6",
     "mypy==2.4.1",
     "hatchling>=1.27",
-    # Real PostgreSQL with no Docker requirement. Docker Compose is the
-    # documented default for development; this is the fallback for machines
-    # that cannot run containers, and it is what the test suite uses when
-    # TEST_DATABASE_URL is not set. Bundles actual PostgreSQL binaries.
-    "embedded-postgres>=18.0.0,<19",
 ]
+
+# Real PostgreSQL with no Docker requirement — the fallback for machines that
+# cannot run containers. Kept OUT of `dev` on purpose: it ships platform-specific
+# PostgreSQL binaries, so making it a dev dependency means one missing wheel
+# breaks every CI job at install time, including lint. CI has a PostgreSQL
+# service container and never needs this. Locally: `pip install -e ".[dev,pg]"`.
+pg = ["embedded-postgres>=18.0.0,<19"]
 
 [project.scripts]
 incident-engine = "incident_engine.cli:main"
