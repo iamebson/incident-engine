@@ -381,9 +381,12 @@ a row stuck forever.
 retrying burns the delivery's attempts on a permanent error. Only timeouts, 5xx,
 408, and 429 are retried, with jittered backoff, then dead-lettered.
 
-**Resolution cancels the rest.** Otherwise a two-minute incident still pages the
-secondary ten minutes later, which is the difference between an escalation policy
-and a nuisance.
+**Resolution cancels the rest — however it happened.** Otherwise a two-minute
+incident still pages the secondary ten minutes later, which is the difference
+between an escalation policy and a nuisance. Both paths cancel: a monitor
+recovering on its own, and an engineer resolving from the war room (via
+`/resolve` or a `resolved` timeline update), which does not change the monitor's
+status and so would otherwise never cancel anything.
 
 **Email goes over an HTTP API, not SMTP.** Render's free tier blocks outbound
 ports 25/465/587; an SMTP implementation would work locally and fail silently in

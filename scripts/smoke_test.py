@@ -14,6 +14,9 @@ Exit code 0 means every step passed.
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
+import http.server
 import json
 import os
 import pathlib
@@ -21,6 +24,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -29,6 +33,28 @@ import uuid
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PORT = 8123
 BASE = f"http://127.0.0.1:{PORT}"
+
+# Webhook POSTs seen by the in-test receiver.
+RECEIVED: list[dict] = []
+
+
+class _Receiver(http.server.BaseHTTPRequestHandler):
+    """Records alert deliveries. Proves the wire format, not just the call."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("content-length") or 0)
+        body = self.rfile.read(length)
+        RECEIVED.append(
+            {"headers": {key.lower(): value for key, value in self.headers.items()}, "body": body}
+        )
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args: object) -> None:  # keep the smoke output readable
+        pass
 
 
 def _port_is_free(port: int) -> bool:
@@ -77,7 +103,7 @@ def main() -> int:
 
     try:
         # ── 1. PostgreSQL ───────────────────────────────────────────────────
-        print("[1/10] starting embedded PostgreSQL")
+        print("[1/11] starting embedded PostgreSQL")
         import embedded_postgres as ep
 
         server = ep.get_server(workdir / "pgdata", cleanup_mode="delete")
@@ -104,7 +130,7 @@ def main() -> int:
         print(f"  ok   postgres at {admin_dsn.rsplit('/', 1)[0]}")
 
         # ── 2. Migrations ───────────────────────────────────────────────────
-        print("[2/10] alembic upgrade head")
+        print("[2/11] alembic upgrade head")
         result = subprocess.run(
             [sys.executable, "-m", "alembic", "upgrade", "head"],
             cwd=ROOT,
@@ -116,7 +142,7 @@ def main() -> int:
         check("migrations applied", result.returncode == 0, f"exit {result.returncode}")
 
         # ── 3. Partition window ─────────────────────────────────────────────
-        print("[3/10] cli ensure-partitions")
+        print("[3/11] cli ensure-partitions")
         part_log = (workdir / "partitions.txt").open("w", encoding="utf-8")
         result = subprocess.run(
             [sys.executable, "-m", "incident_engine.cli", "ensure-partitions"],
@@ -131,7 +157,7 @@ def main() -> int:
         print(f"       {(workdir / 'partitions.txt').read_text(encoding='utf-8').strip()}")
 
         # ── 4. API key via CLI ──────────────────────────────────────────────
-        print("[4/10] cli create-key")
+        print("[4/11] cli create-key")
         key_file = workdir / "key.txt"
         key_out = key_file.open("w", encoding="utf-8")
         result = subprocess.run(
@@ -149,7 +175,7 @@ def main() -> int:
         auth = {"X-API-Key": api_key}
 
         # ── 5. Server ───────────────────────────────────────────────────────
-        print(f"[5/10] starting uvicorn on :{PORT}")
+        print(f"[5/11] starting uvicorn on :{PORT}")
         api = subprocess.Popen(
             [
                 sys.executable,
@@ -183,7 +209,7 @@ def main() -> int:
             raise RuntimeError("uvicorn never became healthy")
 
         # ── 6. HTTP flow ────────────────────────────────────────────────────
-        print("[6/10] exercising the HTTP API")
+        print("[6/11] exercising the HTTP API")
         status, body = _request(
             "POST",
             "/api/v1/monitors",
@@ -244,7 +270,7 @@ def main() -> int:
         check("openapi docs served", status == 200, str(status))
 
         # ── 7. Worker: the real scheduler → prober → ingest loop ────────────
-        print("[7/10] running one worker batch against the live server")
+        print("[7/11] running one worker batch against the live server")
         status, self_monitor = _request(
             "POST",
             "/api/v1/monitors",
@@ -288,7 +314,7 @@ def main() -> int:
         check("worker stored its own sample", (body or {}).get("total", 0) >= 2, str(body))
 
         # ── 8. Incidents: a failing monitor opens one, end to end ────────────
-        print("[8/10] opening an incident from a failing monitor")
+        print("[8/11] opening an incident from a failing monitor")
         status, _broken = _request(
             "POST",
             "/api/v1/monitors",
@@ -347,12 +373,162 @@ def main() -> int:
         check("public incident is titled", bool(active and active[0].get("title")), str(active))
         check("public overall is down", (public or {}).get("overall_status") == "down", str(public))
 
+        # ── 9. Alerting: incident → escalation → a real HTTP webhook ────────
+        # The pytest suite fakes the transport (MockTransport). This drives the
+        # whole path over a real socket with a real signature, which is the part
+        # a fake cannot prove.
+        print("[9/11] paging a real HTTP receiver")
+        secret = "smoke-secret"
+        receiver = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Receiver)
+        threading.Thread(target=receiver.serve_forever, daemon=True).start()
+        hook_port = receiver.server_address[1]
+        try:
+            status, channel = _request(
+                "POST",
+                "/api/v1/alert-channels",
+                body={
+                    "name": "smoke-hook",
+                    "kind": "webhook",
+                    "config": {"url": f"http://127.0.0.1:{hook_port}/hook", "secret": secret},
+                },
+                headers=auth,
+            )
+            check("create alert channel -> 201", status == 201, str(status))
+
+            status, policy = _request(
+                "POST",
+                "/api/v1/escalation-policies",
+                body={
+                    "name": "smoke-default",
+                    "steps": [
+                        {"channel_id": (channel or {}).get("id"), "delay_seconds": 0},
+                        {"channel_id": (channel or {}).get("id"), "delay_seconds": 600},
+                    ],
+                },
+                headers=auth,
+            )
+            check("create escalation policy -> 201", status == 201, str(status))
+            check("policy has both rungs", len((policy or {}).get("steps", [])) == 2, str(policy))
+
+            # A fresh failing monitor: a policy applies when an incident opens,
+            # so the incident has to open after the policy exists.
+            status, _ = _request(
+                "POST",
+                "/api/v1/monitors",
+                body={
+                    "name": "Broken 2",
+                    "url": f"{BASE}/does-not-exist",
+                    "interval_seconds": 10,
+                    "consecutive_failures_to_open": 1,
+                    "min_dwell_seconds": 0,
+                },
+                headers=auth,
+            )
+            check("create second failing monitor -> 201", status == 201, str(status))
+
+            with probe_log.open("w", encoding="utf-8") as handle:
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "incident_engine.cli",
+                        "probe-once",
+                        "--limit",
+                        "5",
+                        "--owner",
+                        "smoke-alert",
+                    ],
+                    cwd=ROOT,
+                    env=env,
+                    stdout=handle,
+                    stderr=log,
+                    check=False,
+                )
+            check("alert probe exit 0", result.returncode == 0, f"exit {result.returncode}")
+
+            # The worker sends due alerts as part of its own loop, so the first
+            # rung is already delivered by the time probe-once returns. That is
+            # the whole path in one process: incident → schedule → real POST.
+            status, ledger = _request("GET", "/api/v1/alert-deliveries?limit=10", headers=auth)
+            rows = ledger if isinstance(ledger, list) else []
+            check("incident scheduled the ladder", len(rows) == 2, str(ledger))
+            check(
+                "worker delivered the first rung",
+                sorted(row["status"] for row in rows) == ["pending", "sent"],
+                str(rows),
+            )
+
+            check("receiver got the webhook", len(RECEIVED) == 1, f"{len(RECEIVED)} request(s)")
+            if RECEIVED:
+                delivered = RECEIVED[0]
+                payload = json.loads(delivered["body"])
+                check(
+                    "webhook carries the step index", payload.get("step_index") == 0, str(payload)
+                )
+                check("webhook carries the severity", bool(payload.get("severity")), str(payload))
+
+                stamp = delivered["headers"].get("x-incident-timestamp", "")
+                expected = hmac.new(
+                    secret.encode(), f"{stamp}.".encode() + delivered["body"], hashlib.sha256
+                ).hexdigest()
+                check(
+                    "webhook signature verifies",
+                    delivered["headers"].get("x-incident-signature") == f"sha256={expected}",
+                    delivered["headers"].get("x-incident-signature", "missing"),
+                )
+
+            # dispatch-once must not re-send what the worker already sent. This is
+            # the duplicate-page property, checked across two processes.
+            dispatch_log = workdir / "dispatch-once.txt"
+            with dispatch_log.open("w", encoding="utf-8") as handle:
+                result = subprocess.run(
+                    [sys.executable, "-m", "incident_engine.cli", "dispatch-once"],
+                    cwd=ROOT,
+                    env=env,
+                    stdout=handle,
+                    stderr=log,
+                    check=False,
+                )
+            summary = dispatch_log.read_text(encoding="utf-8").strip()
+            for line in summary.splitlines():
+                print(f"       {line}")
+            check("dispatch-once exit 0", result.returncode == 0, f"exit {result.returncode}")
+            check(
+                "dispatch-once did not page twice",
+                len(RECEIVED) == 1,
+                f"{len(RECEIVED)} request(s)",
+            )
+
+            status, ledger = _request("GET", "/api/v1/alert-deliveries?limit=10", headers=auth)
+            rows = ledger if isinstance(ledger, list) else []
+            check(
+                "second rung waits, is not sent early",
+                sorted(row["status"] for row in rows) == ["pending", "sent"],
+                str(rows),
+            )
+
+            # Resolving by hand must cancel the rung that has not fired yet.
+            incident_id = rows[0]["incident_id"] if rows else "missing"
+            status, _ = _request("POST", f"/api/v1/incidents/{incident_id}/resolve", headers=auth)
+            check("manual resolve -> 200", status == 200, str(status))
+
+            status, ledger = _request("GET", "/api/v1/alert-deliveries?limit=10", headers=auth)
+            rows = ledger if isinstance(ledger, list) else []
+            check(
+                "manual resolve cancelled the remaining rung",
+                sorted(row["status"] for row in rows) == ["cancelled", "sent"],
+                str(rows),
+            )
+        finally:
+            receiver.shutdown()
+            receiver.server_close()
+
         # ── 9. SSE over real HTTP ───────────────────────────────────────────
         # The automated suite drives the SSE generator directly, because an ASGI
         # test transport buffers whole responses and an infinite stream hangs it.
         # That leaves the HTTP framing untested there, so it is checked here
         # against a real uvicorn process: headers, framing, and replay.
-        print("[9/10] reading the live stream over HTTP")
+        print("[10/11] reading the live stream over HTTP")
         sse_lines: list[str] = []
         stream_request = urllib.request.Request(f"{BASE}/api/v1/public/stream")
         stream_request.add_header("Last-Event-ID", "0")
@@ -389,7 +565,7 @@ def main() -> int:
         )
 
         # ── 10. Teardown ────────────────────────────────────────────────────
-        print("[10/10] tearing down")
+        print("[11/11] tearing down")
         check("no failures recorded", not failures)
 
     except Exception as error:

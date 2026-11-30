@@ -455,6 +455,44 @@ async def test_recovery_cancels_pending_escalations(client, api_key: str) -> Non
     assert statuses == ["cancelled", "cancelled", "cancelled"]
 
 
+@pytest.mark.integration
+async def test_manual_resolve_cancels_pending_escalations(client, api_key: str) -> None:
+    """An engineer resolving from the war room must stop the ladder too.
+
+    A monitor-driven recovery cancels (above), but a hand resolve does not change
+    the monitor's status, so nothing else would ever cancel the remaining rungs.
+    """
+    channel = await make_channel(client, api_key)
+    await make_policy(client, api_key, channel["id"], delays=[0, 60, 300])
+    await trigger_incident(client, api_key)
+
+    incident_id = (await deliveries())[0]["incident_id"]
+    response = await client.post(f"/api/v1/incidents/{incident_id}/resolve", headers=auth(api_key))
+    assert response.status_code == 200, response.text
+
+    statuses = [row["status"] for row in await deliveries()]
+    assert statuses == ["cancelled", "cancelled", "cancelled"]
+
+
+@pytest.mark.integration
+async def test_resolving_via_a_timeline_update_also_cancels(client, api_key: str) -> None:
+    """The other manual path to `resolved` must not behave differently."""
+    channel = await make_channel(client, api_key)
+    await make_policy(client, api_key, channel["id"], delays=[0, 60, 300])
+    await trigger_incident(client, api_key)
+
+    incident_id = (await deliveries())[0]["incident_id"]
+    response = await client.post(
+        f"/api/v1/incidents/{incident_id}/updates",
+        json={"status": "resolved", "body": "fixed by hand", "is_public": True},
+        headers=auth(api_key),
+    )
+    assert response.status_code == 201, response.text
+
+    statuses = [row["status"] for row in await deliveries()]
+    assert statuses == ["cancelled", "cancelled", "cancelled"]
+
+
 # ── adapters ────────────────────────────────────────────────────────────────
 
 

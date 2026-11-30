@@ -26,6 +26,7 @@ from incident_engine.schemas import (
     IncidentUpdateOut,
     IncidentWithUpdates,
 )
+from incident_engine.services.alerting import cancel_for_incident
 from incident_engine.services.outbox import emit
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
@@ -160,10 +161,15 @@ async def post_update(
     incident = await _get_or_404(session, incident_id)
     now = datetime.now(UTC)
 
+    just_resolved = payload.status == "resolved" and incident.resolved_at is None
     incident.status = payload.status
     incident.updated_at = now
-    if payload.status == "resolved" and incident.resolved_at is None:
+    if just_resolved:
         incident.resolved_at = now
+        # A hand-resolved incident must stop paging the ladder, exactly as an
+        # automatically recovered one does. Otherwise resolving from the war room
+        # still wakes the secondary on-call ten minutes later.
+        await cancel_for_incident(session, incident_id=incident.id, now=now)
     elif payload.status != "resolved" and incident.resolved_at is not None:
         # Re-opening a resolved incident would violate the history it is meant to
         # record, so a status change away from resolved is rejected.
@@ -258,6 +264,9 @@ async def resolve_incident(
         incident.resolved_at = now
         incident.status = "resolved"
         incident.updated_at = now
+        # Resolving is resolving: stop whatever rungs of the ladder have not
+        # fired yet. See services.alerting.cancel_for_incident.
+        await cancel_for_incident(session, incident_id=incident.id, now=now)
         session.add(
             IncidentUpdate(
                 incident_id=incident.id,
