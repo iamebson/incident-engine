@@ -119,6 +119,7 @@ switch ($Task) {
     'fmt'       { Invoke-Python -m ruff format src tests migrations scripts; Invoke-Python -m ruff check --fix src tests migrations scripts }
     'typecheck' { Invoke-Python -m mypy }
     'smoke'     { Invoke-Python scripts/smoke_test.py }
+    'demo'      { Invoke-Python scripts/demo_server.py }
 
     'check' {
         Invoke-Python -m ruff check src tests migrations scripts

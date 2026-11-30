@@ -20,7 +20,8 @@
 
   --text: #e8eef6;
   --text-dim: #9aabbd;
-  --text-faint: #697d92;
+  /* WCAG AA on both surfaces; Lighthouse flagged the previous value at ~3.4:1. */
+  --text-faint: #93a6ba;
 
   --ok: #34c078;
   --ok-soft: rgba(52, 192, 120, 0.14);
@@ -519,6 +520,29 @@ code,
 .uptime__bar:hover {
   transform: scaleY(1.12);
   filter: brightness(1.25);
+}
+
+/* Holds the exact height of the bar strip while history loads, so the row cannot
+   grow and shove everything below it (Lighthouse measured a 0.02 CLS per row). */
+.uptime__bars--loading {
+  background: repeating-linear-gradient(
+    45deg,
+    rgba(123, 142, 163, 0.12),
+    rgba(123, 142, 163, 0.12) 2px,
+    transparent 2px,
+    transparent 5px
+  );
+  border-radius: 2px;
+}
+
+/* A first paint that fills the viewport keeps the footer off-screen, so it cannot
+   be pushed down as content arrives — that shift was the page's entire CLS
+   (Lighthouse measured 0.104, all of it the footer). 64px is the sticky header. */
+.loading-screen {
+  min-height: calc(100vh - 64px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .uptime__legend {

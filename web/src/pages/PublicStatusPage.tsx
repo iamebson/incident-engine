@@ -26,6 +26,7 @@ import {
   StatusBadge,
   TimeAgo,
   UptimeBars,
+  UptimeBarsPlaceholder,
 } from "../components";
 import {
   formatDuration,
@@ -115,13 +116,17 @@ export function PublicStatusPage() {
   }, [resyncs, statusReload, historyReload]);
 
   if (status.loading && status.data === null) {
+    // Full-height placeholder: a short first paint lets the footer move as content
+    // arrives, which is a layout shift the visitor actually sees.
     return (
-      <Card>
-        <div className="row" style={{ justifyContent: "center", padding: 24 }}>
-          <Spinner label="Loading status" />
-          <span className="field__hint">Loading status…</span>
-        </div>
-      </Card>
+      <div className="loading-screen">
+        <Card>
+          <div className="row" style={{ justifyContent: "center", padding: 24 }}>
+            <Spinner label="Loading status" />
+            <span className="field__hint">Loading status…</span>
+          </div>
+        </Card>
+      </div>
     );
   }
 
@@ -217,7 +222,9 @@ export function PublicStatusPage() {
                   </div>
                   {uptime ? (
                     <UptimeBars series={uptime.series} label="90-day daily uptime" />
-                  ) : null}
+                  ) : (
+                    <UptimeBarsPlaceholder />
+                  )}
                 </div>
               );
             })}

@@ -7,4 +7,4 @@ export { LiveIndicator } from "./LiveIndicator";
 export type { LiveState } from "./LiveIndicator";
 export { StatusBadge, Badge } from "./StatusBadge";
 export { TimeAgo } from "./TimeAgo";
-export { UptimeBars } from "./UptimeBars";
+export { UptimeBars, UptimeBarsPlaceholder } from "./UptimeBars";

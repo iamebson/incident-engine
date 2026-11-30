@@ -168,7 +168,7 @@ describe("PublicStatusPage", () => {
     stubApi();
     render(<PublicStatusPage />);
 
-    const bars = await screen.findAllByRole("img", { name: "90-day daily uptime" });
+    const bars = await screen.findAllByRole("img", { name: /90-day daily uptime/ });
     expect(bars.length).toBe(2);
 
     const first = bars[0];

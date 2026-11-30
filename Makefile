@@ -94,6 +94,14 @@ typecheck: ## Mypy (strict)
 .PHONY: check
 check: lint typecheck test ## Everything CI runs
 
+.PHONY: smoke
+smoke: ## End-to-end smoke test (real server, real Postgres, real HTTP)
+	$(PYTHON) scripts/smoke_test.py
+
+.PHONY: demo
+demo: ## Populated demo instance: embedded Postgres, 90 days of seeded history
+	$(PYTHON) scripts/demo_server.py
+
 # ── frontend ─────────────────────────────────────────────────────────────────
 # npm, not pnpm: the frontend is a standalone Vite app with no workspace, so the
 # tool that ships with Node is one less thing to install.

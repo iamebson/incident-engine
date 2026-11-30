@@ -533,6 +533,11 @@ def main() -> int:
         stream_request = urllib.request.Request(f"{BASE}/api/v1/public/stream")
         stream_request.add_header("Last-Event-ID", "0")
         stream_request.add_header("Accept", "text/event-stream")
+        # Ask for gzip explicitly. The server excludes the stream from compression
+        # because compressing it buffers frames and breaks incremental delivery; if
+        # that exclusion is ever removed, urllib does not decompress and the frames
+        # below stop parsing — so this line is the regression guard.
+        stream_request.add_header("Accept-Encoding", "gzip")
         try:
             with urllib.request.urlopen(stream_request, timeout=15) as stream_response:
                 content_type = stream_response.headers.get("content-type", "")

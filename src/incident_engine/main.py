@@ -16,6 +16,7 @@ from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from starlette.middleware.gzip import GZipMiddleware
 
 from incident_engine import __version__
 from incident_engine.api.v1.router import api_router
@@ -31,6 +32,25 @@ OPENAPI_TAGS = [
     {"name": "public", "description": "Unauthenticated status page endpoints."},
     {"name": "ops", "description": "Health and diagnostics."},
 ]
+
+# Paths whose response must never be compressed.
+_STREAMING_PATHS = frozenset({"/api/v1/public/stream"})
+
+
+class SelectiveGZipMiddleware(GZipMiddleware):
+    """gzip everything except the SSE stream.
+
+    Compression buffers frames into a codec's window, which destroys the whole
+    point of Server-Sent Events: incremental delivery, including the keepalive
+    comments that stop proxies reaping an idle connection. Starlette would happily
+    compress the stream, so the exclusion is explicit rather than hopeful.
+    """
+
+    async def __call__(self, scope, receive, send) -> None:  # type: ignore[no-untyped-def]
+        if scope.get("type") == "http" and scope.get("path") in _STREAMING_PATHS:
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 @asynccontextmanager
@@ -84,6 +104,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["X-API-Key", "Idempotency-Key", "Content-Type"],
         expose_headers=["X-Request-ID"],
     )
+
+    # The bundle is ~270 kB of JavaScript; uncompressed that dominates first paint
+    # on a mobile connection. 1 kB floor so tiny JSON responses are not re-encoded
+    # for no gain.
+    app.add_middleware(SelectiveGZipMiddleware, minimum_size=1024)
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):  # type: ignore[no-untyped-def]

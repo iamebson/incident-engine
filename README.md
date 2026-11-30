@@ -143,6 +143,21 @@ Requires a reachable PostgreSQL for the running app; `DATABASE_URL` in `.env`
 points at it. (For a throwaway server, see `tests/conftest.py`, which starts one
 programmatically.)
 
+### Option C — a populated demo, in one command
+
+An empty status page demonstrates nothing, so there is a seeded demo: embedded
+PostgreSQL, 90 days of uptime history (including a real outage, two bad days, and
+a deliberate monitoring gap), a live incident with a timeline, resolved history,
+and one private monitor that must stay off the public page.
+
+```bash
+python scripts/demo_server.py     # or: make demo
+```
+
+It prints the URLs and a demo API key, then serves the API and the built page on
+`http://127.0.0.1:8000`. Needs the `pg` extra and `web/dist` (`make web-build`).
+Nothing is written outside a temp directory.
+
 ---
 
 ## Using the API
@@ -347,11 +362,30 @@ configuration, not a refactor.
 Three surfaces, one small bundle (81 kB gzipped JS, 3.7 kB gzipped CSS), no UI
 framework.
 
+![The public status page](docs/screenshots/status-desktop.png)
+
 | Route | Who it is for | What it does |
 | --- | --- | --- |
 | `#/` | Anyone | Public status page: headline status, per-component uptime bars, active and past incidents with their public timelines |
 | `#/war-room` | On-call engineers | Live incident list, per-incident timeline, post updates, acknowledge, resolve, declare an incident |
 | `#/admin` | Operators | Monitor CRUD, alert channels, escalation policies, the delivery ledger |
+
+Measured with Lighthouse against the seeded demo (`make demo`):
+
+| | Mobile (default throttling) | Desktop |
+| --- | --- | --- |
+| Performance | **99** | **100** |
+| Accessibility | 100 | 100 |
+| Best practices | 100 | 100 |
+| SEO | 100 | 100 |
+| LCP | 1.4 s | 0.6 s |
+| CLS | 0 | 0 |
+| Total bytes | 89 KiB | 89 KiB |
+
+Getting there was four fixes, not one: gzip the bundle (305 KiB → 89 KiB), exclude
+the SSE stream from that gzip (compressing it breaks incremental delivery), give
+the loading state a full viewport of height (the footer was the page's entire CLS),
+and lighten a text token that failed contrast at ~3.4:1.
 
 ```bash
 make web-install     # once
