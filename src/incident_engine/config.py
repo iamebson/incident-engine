@@ -51,6 +51,32 @@ class Settings(BaseSettings):
     max_request_bytes: int = 1_000_000
     idempotency_ttl_hours: int = 24
 
+    # ── Worker / scheduler (M2) ──────────────────────────────────────────────
+    # Identity used to hold leases. Defaults to host:pid at runtime so two
+    # workers on one host are still distinguishable in the database.
+    worker_owner: str | None = None
+    # The vantage name stamped on samples this worker produces. Distinct from
+    # the CI/edge vantages so the multi-vantage quorum in M3 can weigh them
+    # independently.
+    worker_vantage: str = "server"
+    # How many probes may be in flight at once (across all monitors).
+    worker_concurrency: int = 8
+    # How many due monitors one claim round may take. Bounds the transaction.
+    claim_batch_size: int = 20
+    # Added to a monitor's timeout to derive its lease. A lease must always
+    # outlive the work it protects, or another worker reclaims a monitor that is
+    # still being probed and records the result twice.
+    lease_grace_seconds: int = 10
+    # Execution-failure retries (NOT probe failures — see ADR 0005).
+    probe_max_attempts: int = 3
+    backoff_base_seconds: float = 2.0
+    backoff_cap_seconds: float = 300.0
+    # How long a monitor is parked after exhausting its retries, so a persistent
+    # misconfiguration does not produce a dead letter every interval.
+    dead_letter_park_seconds: int = 3600
+    # Idle sleep when nothing is due.
+    worker_idle_sleep_seconds: float = 2.0
+
     # CORS: the static frontend is served from a different origin.
     # `NoDecode` stops pydantic-settings from JSON-decoding the raw environment
     # value before our validator sees it, which is what allows the friendlier

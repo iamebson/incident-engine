@@ -201,6 +201,10 @@ class MonitorState(Base):
     )
     lease_owner: Mapped[str | None] = mapped_column(String(120))
     lease_expires_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    # Counts *execution* failures (our side broke), not probe failures (the
+    # target broke). A failing target is data; a failing worker is a bug.
+    lease_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    last_error: Mapped[str | None] = mapped_column(Text)
 
     updated_at: Mapped[datetime] = mapped_column(
         TZDateTime, nullable=False, server_default=func.now(), onupdate=func.now()
@@ -263,3 +267,33 @@ class IngestRequest(Base):
     created_at: Mapped[datetime] = mapped_column(
         TZDateTime, nullable=False, server_default=func.now()
     )
+
+
+class DeadLetter(Base):
+    """A scheduled probe that exhausted its retries without completing.
+
+    Only *execution* failures land here — the worker could not do its job. A
+    target that answers badly is a legitimate check result, not a dead letter
+    (see ADR 0005). Every row is therefore a signal about our infrastructure or
+    a monitor's configuration, which is exactly what an operator should see.
+    """
+
+    __tablename__ = "dead_letters"
+    __table_args__ = (Index("ix_dead_letters_monitor_created", "monitor_id", desc("created_at")),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    monitor_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("monitors.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+    error: Mapped[str] = mapped_column(Text, nullable=False)
+    # Free-form context (vantage, owner, timing) for debugging after the fact.
+    context: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now()
+    )
+    replayed_at: Mapped[datetime | None] = mapped_column(TZDateTime)

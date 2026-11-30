@@ -183,11 +183,13 @@ def main() -> int:
             raise RuntimeError("uvicorn never became healthy")
 
         # ── 6. HTTP flow ────────────────────────────────────────────────────
-        print("[6/7] exercising the HTTP API")
+        print("[6/8] exercising the HTTP API")
         status, body = _request(
             "POST",
             "/api/v1/monitors",
-            body={"name": "Smoke API", "url": "https://example.com/health"},
+            # Points back at this server's own /healthz, so the whole smoke test
+            # is hermetic: no external network, no flaky third party.
+            body={"name": "Smoke API", "url": f"{BASE}/healthz"},
             headers=auth,
         )
         check("create monitor -> 201", status == 201, str(status))
@@ -241,8 +243,52 @@ def main() -> int:
         status, _ = _request("GET", "/docs")
         check("openapi docs served", status == 200, str(status))
 
-        # ── 7. Teardown ─────────────────────────────────────────────────────
-        print("[7/7] tearing down")
+        # ── 7. Worker: the real scheduler → prober → ingest loop ────────────
+        print("[7/8] running one worker batch against the live server")
+        status, self_monitor = _request(
+            "POST",
+            "/api/v1/monitors",
+            body={"name": "Self", "url": f"{BASE}/healthz", "interval_seconds": 60},
+            headers=auth,
+        )
+        check("create self-monitor -> 201", status == 201, str(status))
+
+        probe_log = workdir / "probe-once.txt"
+        with probe_log.open("w", encoding="utf-8") as handle:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "incident_engine.cli",
+                    "probe-once",
+                    "--limit",
+                    "5",
+                    "--owner",
+                    "smoke",
+                ],
+                cwd=ROOT,
+                env=env,
+                stdout=handle,
+                stderr=log,
+                check=False,
+            )
+        check("probe-once exit 0", result.returncode == 0, f"exit {result.returncode}")
+
+        summary = probe_log.read_text(encoding="utf-8").strip()
+        for line in summary.splitlines():
+            print(f"       {line}")
+        check("worker claimed a due monitor", "processed: 0" not in summary, summary)
+        check("no execution failures", "failed=0" in summary, summary)
+
+        self_id = (self_monitor or {}).get("id")
+        status, body = _request("GET", f"/api/v1/monitors/{self_id}/state", headers=auth)
+        check("worker-probed monitor is up", (body or {}).get("current_status") == "up", str(body))
+
+        status, body = _request("GET", "/api/v1/checks/count", headers=auth)
+        check("worker stored its own sample", (body or {}).get("total", 0) >= 2, str(body))
+
+        # ── 8. Teardown ─────────────────────────────────────────────────────
+        print("[8/8] tearing down")
         check("no failures recorded", not failures)
 
     except Exception as error:

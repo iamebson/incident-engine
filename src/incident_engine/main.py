@@ -7,7 +7,6 @@ constructible inside tests with different settings.
 
 from __future__ import annotations
 
-import logging
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -22,6 +21,7 @@ from incident_engine import __version__
 from incident_engine.api.v1.router import api_router
 from incident_engine.config import Settings, get_settings
 from incident_engine.db import dispose_engine, get_session_factory
+from incident_engine.logging_setup import configure_logging
 
 OPENAPI_TAGS = [
     {"name": "ingest", "description": "Probe result ingestion (vantage points post here)."},
@@ -29,24 +29,6 @@ OPENAPI_TAGS = [
     {"name": "public", "description": "Unauthenticated status page endpoints."},
     {"name": "ops", "description": "Health and diagnostics."},
 ]
-
-
-def configure_logging(level: str) -> None:
-    logging.basicConfig(level=level, format="%(message)s")
-    structlog.configure(
-        processors=[
-            structlog.contextvars.merge_contextvars,
-            structlog.processors.add_log_level,
-            structlog.processors.TimeStamper(fmt="iso", utc=True),
-            structlog.processors.StackInfoRenderer(),
-            structlog.processors.format_exc_info,
-            structlog.processors.JSONRenderer(),
-        ],
-        wrapper_class=structlog.make_filtering_bound_logger(
-            getattr(logging, level.upper(), logging.INFO)
-        ),
-        cache_logger_on_first_use=True,
-    )
 
 
 @asynccontextmanager

@@ -2,15 +2,19 @@
 
     python -m incident_engine.cli create-key --name local-dev
     python -m incident_engine.cli ensure-partitions
+    python -m incident_engine.cli probe-once --limit 5
+    python -m incident_engine.cli dead-letters
 
-Uses its own short-lived engine rather than the app's module-level singleton, so
-it works without starting the web server.
+Uses its own short-lived engine for the administrative commands so they work
+without starting the web server. `probe-once` is the exception: it drives the
+real worker, so it configures the module-level engine the worker expects.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 from collections.abc import Sequence
 
@@ -45,6 +49,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     partitions.add_argument("--months-back", type=int, default=1)
     partitions.add_argument("--months-ahead", type=int, default=3)
+
+    probe_once = sub.add_parser(
+        "probe-once",
+        help="Run one worker batch and exit (useful for demos and cron)",
+    )
+    probe_once.add_argument(
+        "--limit", type=int, default=10, help="Maximum monitors to claim (default: 10)"
+    )
+    probe_once.add_argument("--owner", default=None, help="Lease owner label")
+
+    dead_letters = sub.add_parser("dead-letters", help="List recent dead letters")
+    dead_letters.add_argument("--limit", type=int, default=20)
 
     sub.add_parser("whoami", help="Print the resolved configuration")
     return parser
@@ -103,6 +119,70 @@ async def _ensure_partitions(months_back: int, months_ahead: int) -> int:
     return 0
 
 
+async def _probe_once(limit: int, owner: str | None) -> int:
+    """Drive the real worker for exactly one batch, then stop."""
+    from incident_engine.db import configure, dispose_engine
+    from incident_engine.logging_setup import configure_logging
+    from incident_engine.worker.runner import Worker
+
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    # Copy the settings rather than mutating them: the worker reads its batch
+    # size from settings, and a shared mutable object is a trap.
+    scoped = settings.model_copy(update={"claim_batch_size": max(1, limit)})
+
+    configure(settings.database_url)
+    worker = Worker(scoped, owner=owner or f"cli:{os.getpid()}")
+    try:
+        processed = await worker.run_once()
+    finally:
+        await worker.close()
+        await dispose_engine()
+
+    print(f"processed: {processed}")
+    print(
+        "stats: "
+        f"claimed={worker.stats['claimed']} "
+        f"completed={worker.stats['completed']} "
+        f"failed={worker.stats['failed']} "
+        f"dead_lettered={worker.stats['dead_lettered']}"
+    )
+    return 0
+
+
+async def _dead_letters(limit: int) -> int:
+    settings = get_settings()
+    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    try:
+        async with engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT d.id, d.monitor_id, m.name, d.attempts, d.error, d.created_at
+                        FROM dead_letters d
+                        LEFT JOIN monitors m ON m.id = d.monitor_id
+                        ORDER BY d.created_at DESC
+                        LIMIT :limit
+                        """
+                    ),
+                    {"limit": limit},
+                )
+            ).all()
+    finally:
+        await engine.dispose()
+
+    if not rows:
+        print("no dead letters — nothing has exhausted its retries")
+        return 0
+
+    for row in rows:
+        label = row.name or "(deleted monitor)"
+        print(f"{row.created_at:%Y-%m-%d %H:%M:%S}  {label}  attempts={row.attempts}")
+        print(f"    {row.error}")
+    return 0
+
+
 async def _whoami() -> int:
     settings = get_settings()
     engine = create_async_engine(settings.database_url, poolclass=NullPool)
@@ -114,6 +194,7 @@ async def _whoami() -> int:
     redacted = settings.database_url.split("@")[-1] if "@" in settings.database_url else "?"
     print(f"environment : {settings.environment}")
     print(f"database    : ...@{redacted}")
+    print(f"vantage     : {settings.worker_vantage}")
     print(f"server      : {version}")
     return 0
 
@@ -123,6 +204,10 @@ async def _dispatch(args: argparse.Namespace) -> int:
         return await _create_key(args.name, args.scopes)
     if args.command == "ensure-partitions":
         return await _ensure_partitions(args.months_back, args.months_ahead)
+    if args.command == "probe-once":
+        return await _probe_once(args.limit, args.owner)
+    if args.command == "dead-letters":
+        return await _dead_letters(args.limit)
     if args.command == "whoami":
         return await _whoami()
     raise AssertionError(f"unhandled command: {args.command}")

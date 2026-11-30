@@ -1,4 +1,4 @@
-# Incident Engine — PowerShell developer entrypoints.
+﻿# Incident Engine - PowerShell developer entrypoints.
 #
 # The Makefile is the canonical interface (CI, Linux, recruiters). This is the
 # Windows equivalent, for machines without `make`.
@@ -10,7 +10,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('help', 'install', 'up', 'down', 'dev', 'migrate', 'migrate-down',
+    [ValidateSet('help', 'install', 'up', 'down', 'dev', 'worker', 'probe-once',
+        'dead-letters', 'migrate', 'migrate-down',
         'partitions', 'key', 'test', 'test-unit', 'test-integration', 'lint',
         'fmt', 'typecheck', 'check', 'smoke', 'clean')]
     [string]$Task = 'help',
@@ -37,13 +38,16 @@ function Invoke-Python {
 switch ($Task) {
     'help' {
         Write-Host ''
-        Write-Host 'Incident Engine — available tasks' -ForegroundColor Cyan
+        Write-Host 'Incident Engine - available tasks' -ForegroundColor Cyan
         Write-Host ''
         $tasks = @(
             @('install',            'Create .venv and install the package with dev extras'),
             @('up',                 'Start Postgres + Redis via docker compose'),
             @('down',               'Stop the local stack (keeps data)'),
             @('dev',                'Run the API with autoreload on :8000'),
+            @('worker',             'Run the scheduler/prober worker'),
+            @('probe-once',         'Run exactly one worker batch and exit'),
+            @('dead-letters',       'List probes that exhausted their retries'),
             @('migrate',            'Apply migrations to head'),
             @('migrate-down',       'Roll back one migration'),
             @('partitions',         'Ensure the rolling partition window'),
@@ -75,6 +79,9 @@ switch ($Task) {
     'up'      { docker compose up -d postgres redis }
     'down'    { docker compose down }
     'dev'     { Invoke-Python -m uvicorn incident_engine.main:app --reload --port 8000 }
+    'worker'  { Invoke-Python -m incident_engine.worker }
+    'probe-once'   { Invoke-Python -m incident_engine.cli probe-once --limit 5 }
+    'dead-letters' { Invoke-Python -m incident_engine.cli dead-letters }
     'migrate' { Invoke-Python -m alembic upgrade head }
     'migrate-down' { Invoke-Python -m alembic downgrade -1 }
     'partitions'   { Invoke-Python -m incident_engine.cli ensure-partitions }

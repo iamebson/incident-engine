@@ -173,7 +173,11 @@ async def test_series_returns_raw_points_oldest_first(client, api_key: str) -> N
 @pytest.mark.integration
 async def test_series_buckets_samples_together(client, api_key: str) -> None:
     monitor = await create_monitor(client, api_key)
-    base = datetime.now(UTC) - timedelta(hours=2)
+    # Anchor at minute 5 of the previous hour, not `now - 2h`. Two samples 30s
+    # apart must share an hour bucket, and a `now`-relative anchor straddles the
+    # boundary whenever the test happens to run in the last 30s of an hour —
+    # which made this test flaky.
+    base = datetime.now(UTC).replace(minute=5, second=0, microsecond=0) - timedelta(hours=1)
 
     await _ingest(
         client,

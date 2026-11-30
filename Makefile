@@ -42,6 +42,18 @@ nuke: ## Stop the local stack AND delete the data volume
 dev: ## Run the API with autoreload against the local stack
 	$(PYTHON) -m uvicorn incident_engine.main:app --reload --port 8000
 
+.PHONY: worker
+worker: ## Run the scheduler/prober worker
+	$(PYTHON) -m incident_engine.worker
+
+.PHONY: probe-once
+probe-once: ## Run exactly one worker batch and exit
+	$(PYTHON) -m incident_engine.cli probe-once --limit 5
+
+.PHONY: dead-letters
+dead-letters: ## List probes that exhausted their retries
+	$(PYTHON) -m incident_engine.cli dead-letters
+
 .PHONY: migrate
 migrate: ## Apply migrations up to head
 	$(PYTHON) -m alembic upgrade head

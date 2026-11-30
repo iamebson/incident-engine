@@ -74,5 +74,47 @@ services:
           path: ./src
           target: /app/src
 
+  # The same image, different command. This is the process split that AWS will
+  # turn into two ECS services; locally it proves the API does not depend on the
+  # worker running in-process.
+  worker:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+asyncpg://incident:incident@postgres:5432/incident_engine
+      REDIS_URL: redis://redis:6379/0
+      # Migrations belong to the api service; two containers running
+      # `alembic upgrade` concurrently is a race we do not need.
+      RUN_MIGRATIONS: "0"
+      WORKER_VANTAGE: compose-worker
+    command: ["python", "-m", "incident_engine.worker"]
+    # The image's HEALTHCHECK curls :8000/healthz, which is right for the API and
+    # wrong for a worker. A worker serves no HTTP, so it reported unhealthy
+    # forever (confirmed: failing streak 3, urllib traceback) — and any
+    # orchestrator that acts on health would kill and restart it in a loop.
+    #
+    # This checks the worker's real external dependency instead: can it reach the
+    # database and read its configuration? That catches the common failures (DB
+    # down, bad credentials, wrong URL).
+    #
+    # A better liveness signal is "has the loop completed an iteration recently",
+    # which needs a heartbeat. That belongs with the observability work in M8;
+    # this is the honest interim check.
+    healthcheck:
+      test: ["CMD", "python", "-m", "incident_engine.cli", "whoami"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        # Ensures migrations have run before the worker tries to claim anything.
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   pgdata:

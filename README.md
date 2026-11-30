@@ -10,10 +10,11 @@ engineering that CRUD apps never touch: event-driven ingestion, idempotency,
 concurrency control, background workers, real-time fan-out, and cloud deployment
 with infrastructure as code.
 
-> **Status: Milestone 1 of 11 complete.** Ingestion, storage, monitor CRUD, and
-> the public status endpoint are built and tested. Incidents, real-time streaming,
-> alerting, and the AWS/Terraform deployment are planned — see
-> [PLAN.md](PLAN.md) for the full architecture and milestone breakdown.
+> **Status: Milestones 0–2 of 11 complete.** Ingestion, storage, monitor CRUD, the
+> public status endpoint, and the background scheduler/prober pool are built and
+> tested. Incidents, real-time streaming, alerting, and the AWS/Terraform
+> deployment are planned — see [PLAN.md](PLAN.md) for the full architecture and
+> milestone breakdown.
 
 ---
 
@@ -87,6 +88,8 @@ Arguments for and against the choices that matter are recorded as ADRs in
 - [ADR 0002](docs/adr/0002-postgres-as-queue-and-idempotency.md) — PostgreSQL as the queue and the source of idempotency
 - [ADR 0003](docs/adr/0003-partitioned-check-results.md) — partition `check_results` monthly, with a DEFAULT safety net
 - [ADR 0004](docs/adr/0004-free-tier-first-aws-lab-second.md) — free-tier hosting first, AWS as a time-boxed lab
+- [ADR 0005](docs/adr/0005-scheduler-state-on-monitor-state.md) — the scheduler queue lives on `monitor_state`; no separate job table
+- [ADR 0006](docs/adr/0006-probe-failures-are-data.md) — a failed probe is data; only *execution* failures are retried
 
 ---
 
@@ -122,6 +125,12 @@ python -m venv .venv
 The `pg` extra is what makes this work without Docker: it ships real PostgreSQL
 binaries. CI installs only `.[dev]` and gets PostgreSQL from a service container
 instead, so a missing wheel can never break the lint job.
+
+> **Windows note.** `.\scripts\dev.ps1` is the equivalent of the Makefile on
+> machines without `make`. If it fails with *"running scripts is disabled on this
+> system"*, the execution policy is `Restricted`. Either bypass it for one command:
+> `powershell -ExecutionPolicy Bypass -File .\scripts\dev.ps1 help`, or allow
+> locally-authored scripts once: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
 
 Requires a reachable PostgreSQL for the running app; `DATABASE_URL` in `.env`
 points at it. (For a throwaway server, see `tests/conftest.py`, which starts one
@@ -189,6 +198,46 @@ Every submitted check is accounted for exactly once:
 
 ---
 
+## Running the worker
+
+The worker claims due monitors, probes them, and records the results. It is the
+same image with a different command, so it runs as a second process under Compose
+(and as its own ECS service on AWS) without any in-process coupling.
+
+```bash
+docker compose up -d          # api, worker, postgres, redis
+docker compose logs -f worker
+
+# or run it directly
+python -m incident_engine.worker
+
+# drive exactly one batch and exit — useful for demos and for cron
+python -m incident_engine.cli probe-once --limit 5
+
+# inspect anything that exhausted its retries
+python -m incident_engine.cli dead-letters
+```
+
+**How claiming works.** Due rows are selected and leased in a single statement
+using `FOR UPDATE SKIP LOCKED`, so N workers contend without blocking and without
+double-claiming. A lease is derived from the monitor's own timeout plus a grace
+period — a fixed lease shorter than a timeout would let a second worker steal a
+monitor that is still being probed and record the sample twice. A `kill -9`'d
+worker strands nothing: the lease expires and the monitor is reclaimed.
+
+**Retries mean something specific here.** A probe that *completes* — a 503, a
+refusal, a timeout — is recorded as a check result and never retried; retrying it
+would double-count failures and open incidents early. Only an exception escaping
+our own code is retried, with jittered exponential backoff, and dead-lettered
+after `PROBE_MAX_ATTEMPTS`. See [ADR 0006](docs/adr/0006-probe-failures-are-data.md).
+
+**Scheduling does not drift.** The next run is computed from the *scheduled* time
+rather than completion time, so a 60-second monitor stays 60 seconds forever. If
+the worker was down, it snaps forward instead of firing the whole backlog at a
+target that may be down precisely because it is overloaded.
+
+---
+
 ## Testing
 
 ```bash
@@ -244,7 +293,8 @@ docs/adr/          architecture decision records
 | --- | --- | --- |
 | M0 | Repo scaffold, tooling, CI, ADRs | ✅ |
 | M1 | Ingest, storage, monitors, public status | ✅ |
-| M2 | Scheduler + prober pool (leases, retries, DLQ) | next |
+| M2 | Scheduler + prober pool (leases, retries, DLQ) | ✅ |
+| M3 | Detection state machine, incidents, transactional outbox | next |
 | M3 | Detection state machine, incidents, transactional outbox | planned |
 | M4 | Real-time: SSE with `Last-Event-ID` replay, WebSocket war room | planned |
 | M5 | Alerting + escalation (email/Slack/webhook, dedup) | planned |

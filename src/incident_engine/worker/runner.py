@@ -1,0 +1,243 @@
+"""The worker loop.
+
+Failure handling is deliberately split in two, and the split is the interesting
+part of this module:
+
+* **A probe that completes** — success, timeout, connection refused — is recorded
+  as a check result and resets the retry counter. It is data about the target.
+* **An exception escaping us** — a bug, broken config, database failure — is an
+  execution failure. It increments `lease_attempts`, schedules a jittered retry,
+  and eventually dead-letters.
+
+Retrying a failing probe would be actively harmful: it would double-report
+failures and corrupt the consecutive-failure counter that decides when an
+incident opens. See ADR 0005.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import signal
+import socket
+
+import httpx
+import structlog
+
+from incident_engine.config import Settings, get_settings
+from incident_engine.db import get_session_factory
+from incident_engine.logging_setup import configure_logging
+from incident_engine.worker.prober import probe_monitor
+from incident_engine.worker.scheduling import (
+    ClaimedMonitor,
+    claim_due_monitors,
+    complete_probe,
+    record_execution_failure,
+)
+
+log = structlog.get_logger("incident_engine.worker")
+
+
+def default_owner() -> str:
+    """Stable, human-readable lease holder: `hostname:pid`."""
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
+class Worker:
+    """Claim → probe → record loop."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        owner: str | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.owner = owner or self.settings.worker_owner or default_owner()
+        self._client = client
+        self._owns_client = client is None
+        self._stop = asyncio.Event()
+        self.stats: dict[str, int] = {
+            "claimed": 0,
+            "completed": 0,
+            "failed": 0,
+            "dead_lettered": 0,
+        }
+
+    # ── lifecycle ────────────────────────────────────────────────────────────
+
+    def request_stop(self) -> None:
+        """Ask the loop to finish the current batch and exit."""
+        self._stop.set()
+
+    def install_signal_handlers(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        """Stop cleanly on SIGINT/SIGTERM.
+
+        Windows event loops do not implement `add_signal_handler`, so fall back to
+        `signal.signal`, which is only legal on the main thread.
+        """
+        target = loop or asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                target.add_signal_handler(sig, self.request_stop)
+            except (NotImplementedError, RuntimeError, AttributeError):
+                try:
+                    signal.signal(sig, lambda *_: self.request_stop())
+                except (ValueError, OSError):
+                    log.warning("worker.signal_unavailable", signal=sig.name)
+
+    async def close(self) -> None:
+        if self._client is not None and self._owns_client:
+            await self._client.aclose()
+            self._client = None
+
+    async def _http(self) -> httpx.AsyncClient:
+        if self._client is None:
+            # One pooled client for the whole worker: connection reuse across
+            # probes is most of the difference between a prober that scales and
+            # one that spends its time in TCP handshakes.
+            self._client = httpx.AsyncClient(headers={"User-Agent": "incident-engine-prober/0.1"})
+        return self._client
+
+    # ── one iteration ────────────────────────────────────────────────────────
+
+    async def claim(self) -> list[ClaimedMonitor]:
+        async with get_session_factory()() as session:
+            claims = await claim_due_monitors(
+                session,
+                owner=self.owner,
+                batch_size=self.settings.claim_batch_size,
+                lease_grace_seconds=self.settings.lease_grace_seconds,
+            )
+            # Commit makes the leases visible to other workers. An uncommitted
+            # claim is a claim that never happened.
+            await session.commit()
+            return claims
+
+    async def process(self, claim: ClaimedMonitor) -> None:
+        client = await self._http()
+        try:
+            outcome = await probe_monitor(client, claim.monitor)
+        except Exception as exc:  # becomes an execution failure
+            await self._record_failure(claim, exc)
+            return
+
+        try:
+            async with get_session_factory()() as session:
+                await complete_probe(
+                    session,
+                    claim=claim,
+                    outcome=outcome,
+                    vantage=self.settings.worker_vantage,
+                )
+                await session.commit()
+            self.stats["completed"] += 1
+            log.info(
+                "probe.completed",
+                monitor_id=str(claim.monitor.id),
+                ok=outcome.ok,
+                status_code=outcome.status_code,
+                latency_ms=outcome.latency_ms,
+            )
+        except Exception as exc:
+            await self._record_failure(claim, exc)
+
+    async def _record_failure(self, claim: ClaimedMonitor, exc: BaseException) -> None:
+        """Record an execution failure in its own session.
+
+        A separate session on purpose: if the failure came from a broken database
+        transaction, the original session is unusable and would roll back the very
+        bookkeeping that lets us retry.
+        """
+        self.stats["failed"] += 1
+        error = f"{type(exc).__name__}: {exc}"
+        log.error(
+            "probe.execution_failed",
+            monitor_id=str(claim.monitor.id),
+            error=error,
+        )
+        try:
+            async with get_session_factory()() as session:
+                dead_lettered = await record_execution_failure(
+                    session, claim=claim, error=error, settings=self.settings
+                )
+                await session.commit()
+        except Exception:
+            log.exception("probe.failure_unrecorded", monitor_id=str(claim.monitor.id))
+            return
+
+        if dead_lettered:
+            self.stats["dead_lettered"] += 1
+            log.error(
+                "probe.dead_lettered",
+                monitor_id=str(claim.monitor.id),
+                attempts=claim.attempts + 1,
+                parked_seconds=self.settings.dead_letter_park_seconds,
+            )
+
+    async def run_once(self) -> int:
+        """Claim and process one batch. Returns how many monitors were handled."""
+        claims = await self.claim()
+        if not claims:
+            return 0
+
+        self.stats["claimed"] += len(claims)
+        semaphore = asyncio.Semaphore(max(1, self.settings.worker_concurrency))
+
+        async def _guarded(claim: ClaimedMonitor) -> None:
+            async with semaphore:
+                await self.process(claim)
+
+        # One monitor's failure must never abort the batch. Each `process` opens
+        # and commits its own transaction, so a rollback is local to one probe.
+        await asyncio.gather(*(_guarded(claim) for claim in claims), return_exceptions=True)
+        return len(claims)
+
+    async def _sleep_until_idle(self) -> None:
+        # Wake immediately if stop was requested; otherwise sleep out the idle
+        # interval. Both outcomes are normal, so neither is an error.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(
+                self._stop.wait(), timeout=self.settings.worker_idle_sleep_seconds
+            )
+
+    async def run(self) -> None:
+        log.info(
+            "worker.started",
+            owner=self.owner,
+            vantage=self.settings.worker_vantage,
+            concurrency=self.settings.worker_concurrency,
+            batch_size=self.settings.claim_batch_size,
+        )
+        try:
+            while not self._stop.is_set():
+                try:
+                    processed = await self.run_once()
+                except Exception:  # the loop must survive its own bugs
+                    log.exception("worker.iteration_failed")
+                    processed = 0
+
+                if processed == 0:
+                    await self._sleep_until_idle()
+        finally:
+            await self.close()
+            log.info("worker.stopped", **self.stats)
+
+
+def main() -> int:
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    settings.validate_for_runtime()
+
+    async def _run() -> None:
+        worker = Worker(settings)
+        worker.install_signal_handlers()
+        await worker.run()
+
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        return 130
+    return 0
