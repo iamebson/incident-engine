@@ -77,7 +77,7 @@ def main() -> int:
 
     try:
         # ── 1. PostgreSQL ───────────────────────────────────────────────────
-        print("[1/7] starting embedded PostgreSQL")
+        print("[1/9] starting embedded PostgreSQL")
         import embedded_postgres as ep
 
         server = ep.get_server(workdir / "pgdata", cleanup_mode="delete")
@@ -104,7 +104,7 @@ def main() -> int:
         print(f"  ok   postgres at {admin_dsn.rsplit('/', 1)[0]}")
 
         # ── 2. Migrations ───────────────────────────────────────────────────
-        print("[2/7] alembic upgrade head")
+        print("[2/9] alembic upgrade head")
         result = subprocess.run(
             [sys.executable, "-m", "alembic", "upgrade", "head"],
             cwd=ROOT,
@@ -116,7 +116,7 @@ def main() -> int:
         check("migrations applied", result.returncode == 0, f"exit {result.returncode}")
 
         # ── 3. Partition window ─────────────────────────────────────────────
-        print("[3/7] cli ensure-partitions")
+        print("[3/9] cli ensure-partitions")
         part_log = (workdir / "partitions.txt").open("w", encoding="utf-8")
         result = subprocess.run(
             [sys.executable, "-m", "incident_engine.cli", "ensure-partitions"],
@@ -131,7 +131,7 @@ def main() -> int:
         print(f"       {(workdir / 'partitions.txt').read_text(encoding='utf-8').strip()}")
 
         # ── 4. API key via CLI ──────────────────────────────────────────────
-        print("[4/7] cli create-key")
+        print("[4/9] cli create-key")
         key_file = workdir / "key.txt"
         key_out = key_file.open("w", encoding="utf-8")
         result = subprocess.run(
@@ -149,7 +149,7 @@ def main() -> int:
         auth = {"X-API-Key": api_key}
 
         # ── 5. Server ───────────────────────────────────────────────────────
-        print(f"[5/7] starting uvicorn on :{PORT}")
+        print(f"[5/9] starting uvicorn on :{PORT}")
         api = subprocess.Popen(
             [
                 sys.executable,
@@ -183,7 +183,7 @@ def main() -> int:
             raise RuntimeError("uvicorn never became healthy")
 
         # ── 6. HTTP flow ────────────────────────────────────────────────────
-        print("[6/8] exercising the HTTP API")
+        print("[6/9] exercising the HTTP API")
         status, body = _request(
             "POST",
             "/api/v1/monitors",
@@ -244,7 +244,7 @@ def main() -> int:
         check("openapi docs served", status == 200, str(status))
 
         # ── 7. Worker: the real scheduler → prober → ingest loop ────────────
-        print("[7/8] running one worker batch against the live server")
+        print("[7/9] running one worker batch against the live server")
         status, self_monitor = _request(
             "POST",
             "/api/v1/monitors",
@@ -287,8 +287,68 @@ def main() -> int:
         status, body = _request("GET", "/api/v1/checks/count", headers=auth)
         check("worker stored its own sample", (body or {}).get("total", 0) >= 2, str(body))
 
-        # ── 8. Teardown ─────────────────────────────────────────────────────
-        print("[8/8] tearing down")
+        # ── 8. Incidents: a failing monitor opens one, end to end ────────────
+        print("[8/9] opening an incident from a failing monitor")
+        status, _broken = _request(
+            "POST",
+            "/api/v1/monitors",
+            body={
+                "name": "Broken",
+                # This path 404s, which is not the expected status — a completed
+                # probe reporting failure, exactly what should open an incident.
+                "url": f"{BASE}/does-not-exist",
+                "interval_seconds": 10,
+                # Open on the first failure so the smoke test needs one probe
+                # rather than three 10-second waits.
+                "consecutive_failures_to_open": 1,
+                "min_dwell_seconds": 0,
+            },
+            headers=auth,
+        )
+        check("create failing monitor -> 201", status == 201, str(status))
+
+        with probe_log.open("w", encoding="utf-8") as handle:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "incident_engine.cli",
+                    "probe-once",
+                    "--limit",
+                    "5",
+                    "--owner",
+                    "smoke-incident",
+                ],
+                cwd=ROOT,
+                env=env,
+                stdout=handle,
+                stderr=log,
+                check=False,
+            )
+        check("failing probe exit 0", result.returncode == 0, f"exit {result.returncode}")
+        for line in probe_log.read_text(encoding="utf-8").strip().splitlines():
+            print(f"       {line}")
+
+        status, body = _request("GET", "/api/v1/incidents?active_only=true", headers=auth)
+        check("incidents -> 200", status == 200, str(status))
+        incidents = body if isinstance(body, list) else []
+        check("an incident opened", len(incidents) == 1, str(body))
+        incident_id = incidents[0]["id"] if incidents else "missing"
+
+        status, detail = _request("GET", f"/api/v1/incidents/{incident_id}", headers=auth)
+        check("incident -> 200", status == 200, str(status))
+        updates = (detail or {}).get("updates", [])
+        check("incident has a timeline entry", len(updates) >= 1, str(detail))
+        check("timeline names the vantages", "vantage" in str(updates), str(updates))
+
+        status, public = _request("GET", "/api/v1/public/status")
+        active = (public or {}).get("active_incidents", [])
+        check("public status shows the incident", len(active) == 1, str(public))
+        check("public incident is titled", bool(active and active[0].get("title")), str(active))
+        check("public overall is down", (public or {}).get("overall_status") == "down", str(public))
+
+        # ── 9. Teardown ─────────────────────────────────────────────────────
+        print("[9/9] tearing down")
         check("no failures recorded", not failures)
 
     except Exception as error:

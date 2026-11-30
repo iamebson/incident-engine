@@ -12,6 +12,7 @@ rather than mutating one.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 MONITOR_STATUSES = ("unknown", "up", "degraded", "down")
@@ -100,3 +101,53 @@ def fold_sequence(
             successes_to_close=successes_to_close,
         )
     return current
+
+
+def aggregate_status(statuses: Sequence[str], quorum_required: int) -> str | None:
+    """Combine per-vantage opinions into one monitor status.
+
+    Returns `None` when fewer vantages have reported than the quorum demands. That
+    is deliberately *not* the same as "not down": a quorum of 2 with one vantage
+    reporting is an absence of evidence, and treating it as evidence of health
+    would clear incidents on a single flaky reporter.
+
+    With one vantage and `quorum_required=1` this reduces exactly to that
+    vantage's status, which is why single-vantage behaviour is unchanged.
+    """
+    if quorum_required < 1:
+        raise ValueError("quorum_required must be >= 1")
+    if len(statuses) < quorum_required:
+        return None
+    for status in statuses:
+        if status not in MONITOR_STATUSES:
+            raise ValueError(f"invalid vantage status: {status!r}")
+
+    down_votes = sum(1 for status in statuses if status == "down")
+    up_votes = sum(1 for status in statuses if status == "up")
+
+    if down_votes >= quorum_required:
+        return "down"
+    if up_votes >= quorum_required:
+        return "up"
+    # Contested: there is evidence of trouble, just not enough agreement to call
+    # an outage. DEGRADED is the honest answer here — "unknown" is reserved for
+    # having no usable signal at all, and showing it for a service that half the
+    # vantages cannot reach would understate a real problem.
+    if down_votes > 0 or any(status == "degraded" for status in statuses):
+        return "degraded"
+    return "unknown"
+
+
+def transition_kind(previous: str, current: str) -> str:
+    """Classify an aggregate change for incident handling.
+
+    Incidents are edge-triggered on the aggregate status, never on individual
+    samples: `open` only on entry to DOWN, `close` only on leaving it. DEGRADED
+    never opens an incident — it is the soft signal that exists precisely so a
+    single slow check does not page anyone.
+    """
+    if current == "down" and previous != "down":
+        return "open"
+    if previous == "down" and current != "down":
+        return "close"
+    return "none"

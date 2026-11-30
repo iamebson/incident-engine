@@ -15,7 +15,11 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from incident_engine.db import get_session
-from incident_engine.schemas import PublicMonitorStatus, PublicStatusOut
+from incident_engine.schemas import (
+    PublicIncident,
+    PublicMonitorStatus,
+    PublicStatusOut,
+)
 
 router = APIRouter(tags=["public"])
 
@@ -97,8 +101,41 @@ async def public_status(
     if not payload:
         overall = "unknown"
 
+    # An unresolved public incident is the loudest thing on a status page, and it
+    # can exist with no monitor attached (a manual declaration).
+    incident_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT i.id, i.title, i.severity, i.status, i.impact,
+                       i.opened_at, i.resolved_at, m.name AS monitor_name
+                FROM incidents i
+                LEFT JOIN monitors m ON m.id = i.monitor_id
+                WHERE i.is_public
+                  AND i.resolved_at IS NULL
+                ORDER BY i.opened_at DESC
+                LIMIT 50
+                """
+            )
+        )
+    ).all()
+    active_incidents = [
+        PublicIncident(
+            id=row.id,
+            title=row.title,
+            severity=row.severity,
+            status=row.status,
+            impact=row.impact,
+            opened_at=row.opened_at,
+            resolved_at=row.resolved_at,
+            monitor_name=row.monitor_name,
+        )
+        for row in incident_rows
+    ]
+
     return PublicStatusOut(
         generated_at=datetime.now(UTC),
         overall_status=overall,
         monitors=payload,
+        active_incidents=active_incidents,
     )

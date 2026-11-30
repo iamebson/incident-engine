@@ -77,6 +77,14 @@ class Settings(BaseSettings):
     # Idle sleep when nothing is due.
     worker_idle_sleep_seconds: float = 2.0
 
+    # ── Incidents (M3) ───────────────────────────────────────────────────────
+    # A monitor opening this many incidents within the window is marked flapping
+    # on the new one, so the timeline can say so instead of looking like bad luck.
+    flap_window_hours: int = 24
+    flap_threshold: int = 5
+    # How many outbox rows one relay pass publishes.
+    outbox_batch_size: int = 100
+
     # CORS: the static frontend is served from a different origin.
     # `NoDecode` stops pydantic-settings from JSON-decoding the raw environment
     # value before our validator sees it, which is what allows the friendlier

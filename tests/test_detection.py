@@ -9,7 +9,13 @@ from __future__ import annotations
 
 import pytest
 
-from incident_engine.detection import CounterState, fold_check, fold_sequence
+from incident_engine.detection import (
+    CounterState,
+    aggregate_status,
+    fold_check,
+    fold_sequence,
+    transition_kind,
+)
 
 # Policy used by most tests: 3 failures to declare DOWN, 2 successes to recover.
 N, M = 3, 2
@@ -147,3 +153,81 @@ def test_rejects_invalid_state() -> None:
         CounterState(current_status="exploded")
     with pytest.raises(ValueError, match="cannot be negative"):
         CounterState(consecutive_failures=-1)
+
+
+# ── aggregation: how vantage opinions become one monitor status ─────────────
+
+
+@pytest.mark.parametrize("status", ["unknown", "up", "degraded", "down"])
+def test_single_vantage_with_quorum_one_mirrors_its_status(status: str) -> None:
+    """The default configuration must behave exactly like the pre-quorum code."""
+    assert aggregate_status([status], 1) == status
+
+
+def test_quorum_requires_enough_down_votes() -> None:
+    assert aggregate_status(["down", "down", "up"], 2) == "down"
+    assert aggregate_status(["down", "up", "up"], 2) == "up"
+
+
+def test_unanimous_failure_is_down() -> None:
+    assert aggregate_status(["down", "down", "down"], 3) == "down"
+
+
+def test_insufficient_reporting_is_not_health() -> None:
+    """One vantage reporting when two are required is absence of evidence.
+
+    Returning "up" here would clear an incident on a single flaky reporter.
+    """
+    assert aggregate_status(["down"], 2) is None
+    assert aggregate_status([], 1) is None
+    assert aggregate_status(["up"], 3) is None
+
+
+def test_split_vote_with_a_degraded_vantage_is_degraded() -> None:
+    assert aggregate_status(["down", "up", "degraded"], 2) == "degraded"
+
+
+def test_contested_vote_is_degraded_not_unknown() -> None:
+    """Half the vantages cannot reach it: that is a problem, not an absence of data."""
+    assert aggregate_status(["down", "up"], 2) == "degraded"
+    assert aggregate_status(["down", "unknown"], 2) == "degraded"
+
+
+def test_no_evidence_at_all_is_unknown() -> None:
+    assert aggregate_status(["unknown", "unknown"], 2) == "unknown"
+
+
+def test_all_unknown_stays_unknown() -> None:
+    assert aggregate_status(["unknown", "unknown"], 2) == "unknown"
+
+
+def test_aggregate_rejects_bad_input() -> None:
+    with pytest.raises(ValueError, match="quorum_required"):
+        aggregate_status(["down"], 0)
+    with pytest.raises(ValueError, match="invalid vantage status"):
+        aggregate_status(["nonsense"], 1)
+
+
+# ── transitions: what an aggregate change means for incidents ──────────────
+
+
+@pytest.mark.parametrize("previous", ["up", "degraded", "unknown"])
+def test_entering_down_opens(previous: str) -> None:
+    assert transition_kind(previous, "down") == "open"
+
+
+def test_already_down_is_not_a_new_incident() -> None:
+    assert transition_kind("down", "down") == "none"
+
+
+@pytest.mark.parametrize("current", ["up", "degraded", "unknown"])
+def test_leaving_down_closes(current: str) -> None:
+    assert transition_kind("down", current) == "close"
+
+
+@pytest.mark.parametrize(
+    ("previous", "current"), [("up", "degraded"), ("degraded", "up"), ("unknown", "up")]
+)
+def test_soft_changes_are_not_incidents(previous: str, current: str) -> None:
+    """DEGRADED exists so a single slow check does not page anyone."""
+    assert transition_kind(previous, current) == "none"

@@ -102,6 +102,7 @@ class Monitor(Base):
             "consecutive_successes_to_close >= 1", name="ck_monitors_successes_to_close_min"
         ),
         CheckConstraint("min_dwell_seconds >= 0", name="ck_monitors_min_dwell_nonneg"),
+        CheckConstraint("quorum_required >= 1", name="ck_monitors_quorum_min"),
         Index("ix_monitors_active", "is_active", postgresql_where=text("deleted_at IS NULL")),
     )
 
@@ -113,6 +114,11 @@ class Monitor(Base):
     # one so adding scoping later is a migration, not a rewrite). NULL = the
     # default single-tenant workspace.
     org_id: Mapped[uuid.UUID | None] = mapped_column(PgUUID(as_uuid=True), index=True)
+
+    # How many independent vantage points must agree before this monitor is
+    # considered DOWN. Default 1 reproduces single-vantage behaviour exactly,
+    # which is why the M1/M2 test suites still pass unchanged.
+    quorum_required: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
 
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
@@ -297,3 +303,205 @@ class DeadLetter(Base):
         TZDateTime, nullable=False, server_default=func.now()
     )
     replayed_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+
+
+class MonitorVantageState(Base):
+    """Per-vantage evaluation state.
+
+    Exists because quorum needs each vantage's opinion *separately*. Folding three
+    vantages' samples into one counter sequence would make three simultaneous
+    failures look like a streak of three, opening incidents three times too early.
+    Each vantage keeps its own consecutive-failure streak; the monitor's status is
+    then an aggregate of those opinions (see `detection.aggregate_status`).
+    """
+
+    __tablename__ = "monitor_vantage_state"
+    __table_args__ = (
+        CheckConstraint(
+            "current_status IN ('unknown','up','degraded','down')",
+            name="ck_vantage_state_status",
+        ),
+        CheckConstraint("consecutive_failures >= 0", name="ck_vantage_failures_nonneg"),
+        CheckConstraint("consecutive_successes >= 0", name="ck_vantage_successes_nonneg"),
+    )
+
+    monitor_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("monitors.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    vantage: Mapped[str] = mapped_column(String(64), primary_key=True)
+    current_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'unknown'")
+    )
+    consecutive_failures: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    consecutive_successes: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    last_check_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    updated_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+INCIDENT_SEVERITIES = ("minor", "major", "critical")
+INCIDENT_STATUSES = ("investigating", "identified", "monitoring", "resolved")
+
+
+class Incident(Base):
+    """One incident, optionally attached to a monitor (NULL = manually declared)."""
+
+    __tablename__ = "incidents"
+    __table_args__ = (
+        CheckConstraint("severity IN ('minor','major','critical')", name="ck_incidents_severity"),
+        CheckConstraint(
+            "status IN ('investigating','identified','monitoring','resolved')",
+            name="ck_incidents_status",
+        ),
+        # THE guarantee: at most one unresolved incident per monitor, enforced by
+        # the database rather than by application timing. Manual incidents
+        # (monitor_id IS NULL) are exempt so several can be open at once.
+        Index(
+            "one_open_incident_per_monitor",
+            "monitor_id",
+            unique=True,
+            postgresql_where=text("resolved_at IS NULL AND monitor_id IS NOT NULL"),
+        ),
+        Index("ix_incidents_monitor_opened", "monitor_id", desc("opened_at")),
+        Index(
+            "ix_incidents_active",
+            "opened_at",
+            postgresql_where=text("resolved_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    org_id: Mapped[uuid.UUID | None] = mapped_column(PgUUID(as_uuid=True), index=True)
+    # SET NULL: an incident is history and must survive its monitor being removed.
+    monitor_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("monitors.id", ondelete="SET NULL")
+    )
+
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    severity: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'major'")
+    )
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, server_default=text("'investigating'")
+    )
+    impact: Mapped[str | None] = mapped_column(Text)
+    is_public: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    # Set when this monitor has opened too many incidents recently, so the
+    # timeline can say "this is flapping" instead of looking like bad luck.
+    is_flapping: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+
+    opened_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now()
+    )
+    acknowledged_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    resolved_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+
+    created_by: Mapped[str] = mapped_column(
+        String(120), nullable=False, server_default=text("'system'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class IncidentUpdate(Base):
+    """A timeline entry on an incident: what changed and when, in order."""
+
+    __tablename__ = "incident_updates"
+    __table_args__ = (Index("ix_incident_updates_incident_created", "incident_id", "created_at"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    incident_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("incidents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    author: Mapped[str] = mapped_column(
+        String(120), nullable=False, server_default=text("'system'")
+    )
+    is_public: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now()
+    )
+
+
+class Outbox(Base):
+    """Transactional outbox.
+
+    A domain change and its event commit in the same transaction, so an event can
+    neither be lost (change committed, publish failed) nor invented (published,
+    change rolled back). A relay then publishes and marks them.
+
+    This is the piece that makes "event-driven" true rather than aspirational, and
+    it is what Redis in M4 will sit behind without changing any caller.
+    """
+
+    __tablename__ = "outbox"
+    __table_args__ = (
+        Index("ix_outbox_unpublished", "id", postgresql_where=text("published_at IS NULL")),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    aggregate_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    aggregate_id: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now()
+    )
+    published_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+
+
+class ProcessedEvent(Base):
+    """Consumer-side dedup.
+
+    Delivery is at-least-once, so consumers must be idempotent. A row here means
+    "this consumer has already handled this event"; the primary key makes the
+    check-and-claim a single atomic insert.
+    """
+
+    __tablename__ = "processed_events"
+
+    consumer: Mapped[str] = mapped_column(String(64), primary_key=True)
+    event_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    processed_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now()
+    )
+
+
+class StreamEvent(Base):
+    """Durable, ordered event log backing SSE replay in M4.
+
+    `seq` is monotonic, which is exactly what the SSE `Last-Event-ID` header needs:
+    a reconnecting client sends the last seq it saw and the server replays
+    everything after it, with no missed updates.
+    """
+
+    __tablename__ = "stream_events"
+    __table_args__ = (Index("ix_stream_events_channel_seq", "channel", "seq"),)
+
+    seq: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    channel: Mapped[str] = mapped_column(String(64), nullable=False)
+    type: Mapped[str] = mapped_column(String(64), nullable=False)
+    data: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now()
+    )

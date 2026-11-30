@@ -28,6 +28,7 @@ import structlog
 from incident_engine.config import Settings, get_settings
 from incident_engine.db import get_session_factory
 from incident_engine.logging_setup import configure_logging
+from incident_engine.services.outbox import relay_once
 from incident_engine.worker.prober import probe_monitor
 from incident_engine.worker.scheduling import (
     ClaimedMonitor,
@@ -64,6 +65,7 @@ class Worker:
             "completed": 0,
             "failed": 0,
             "dead_lettered": 0,
+            "published": 0,
         }
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -177,10 +179,23 @@ class Worker:
                 parked_seconds=self.settings.dead_letter_park_seconds,
             )
 
+    async def relay(self) -> int:
+        """Publish pending outbox events.
+
+        Runs on every iteration, not just when work was claimed, because events
+        are also produced by the HTTP API (manual incidents, timeline updates).
+        """
+        async with get_session_factory()() as session:
+            published = await relay_once(session, limit=self.settings.outbox_batch_size)
+            await session.commit()
+        self.stats["published"] += published
+        return published
+
     async def run_once(self) -> int:
-        """Claim and process one batch. Returns how many monitors were handled."""
+        """Claim and process one batch, then publish pending events."""
         claims = await self.claim()
         if not claims:
+            await self.relay()
             return 0
 
         self.stats["claimed"] += len(claims)
@@ -193,6 +208,9 @@ class Worker:
         # One monitor's failure must never abort the batch. Each `process` opens
         # and commits its own transaction, so a rollback is local to one probe.
         await asyncio.gather(*(_guarded(claim) for claim in claims), return_exceptions=True)
+
+        # Relay after the probes so their events go out in the same iteration.
+        await self.relay()
         return len(claims)
 
     async def _sleep_until_idle(self) -> None:

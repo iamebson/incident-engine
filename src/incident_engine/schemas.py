@@ -126,6 +126,9 @@ class MonitorBase(BaseModel):
     consecutive_failures_to_open: int = Field(default=3, ge=1, le=50)
     consecutive_successes_to_close: int = Field(default=2, ge=1, le=50)
     min_dwell_seconds: int = Field(default=60, ge=0, le=86_400)
+    # Independent vantage points that must agree before this monitor is DOWN.
+    # 1 reproduces single-vantage behaviour.
+    quorum_required: int = Field(default=1, ge=1, le=10)
     is_public: bool = True
     is_active: bool = True
 
@@ -154,6 +157,7 @@ class MonitorUpdate(BaseModel):
     consecutive_failures_to_open: int | None = Field(default=None, ge=1, le=50)
     consecutive_successes_to_close: int | None = Field(default=None, ge=1, le=50)
     min_dwell_seconds: int | None = Field(default=None, ge=0, le=86_400)
+    quorum_required: int | None = Field(default=None, ge=1, le=10)
     is_public: bool | None = None
     is_active: bool | None = None
 
@@ -190,6 +194,7 @@ class MonitorOut(BaseModel):
     consecutive_failures_to_open: int
     consecutive_successes_to_close: int
     min_dwell_seconds: int
+    quorum_required: int
     is_public: bool
     is_active: bool
     created_at: datetime
@@ -246,6 +251,7 @@ class PublicStatusOut(BaseModel):
     generated_at: datetime
     overall_status: str
     monitors: list[PublicMonitorStatus]
+    active_incidents: list[PublicIncident] = Field(default_factory=list)
 
 
 # ─────────────────────────────── API keys ───────────────────────────────
@@ -270,3 +276,80 @@ class ApiKeyCreated(ApiKeyOut):
 
 class ErrorBody(BaseModel):
     detail: str
+
+
+# ─────────────────────────────── incidents ───────────────────────────────
+
+IncidentStatus = Literal["investigating", "identified", "monitoring", "resolved"]
+IncidentSeverity = Literal["minor", "major", "critical"]
+
+
+class IncidentUpdateOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    incident_id: uuid.UUID
+    status: str
+    body: str
+    author: str
+    is_public: bool
+    created_at: datetime
+
+
+class IncidentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    org_id: uuid.UUID | None
+    monitor_id: uuid.UUID | None
+    title: str
+    severity: str
+    status: str
+    impact: str | None
+    is_public: bool
+    is_flapping: bool
+    opened_at: datetime
+    acknowledged_at: datetime | None
+    resolved_at: datetime | None
+    created_by: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class IncidentWithUpdates(IncidentOut):
+    updates: list[IncidentUpdateOut] = Field(default_factory=list)
+
+
+class IncidentCreate(BaseModel):
+    """A manually declared incident. `monitor_id` may be omitted."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=300)
+    severity: IncidentSeverity = "major"
+    status: IncidentStatus = "investigating"
+    impact: str | None = Field(default=None, max_length=2_000)
+    monitor_id: uuid.UUID | None = None
+    is_public: bool = True
+    body: str = Field(default="Incident declared.", min_length=1, max_length=5_000)
+
+
+class IncidentUpdateCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: IncidentStatus
+    body: str = Field(min_length=1, max_length=5_000)
+    is_public: bool = True
+
+
+class PublicIncident(BaseModel):
+    """What anonymous visitors see: no internal ids beyond the incident itself."""
+
+    id: uuid.UUID
+    title: str
+    severity: str
+    status: str
+    impact: str | None
+    opened_at: datetime
+    resolved_at: datetime | None
+    monitor_name: str | None

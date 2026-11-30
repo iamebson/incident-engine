@@ -35,7 +35,8 @@ TEST_DB_NAME = "incident_engine_test"
 
 # Tables truncated between tests. CASCADE covers partitions of check_results.
 _TRUNCATE_SQL = (
-    "TRUNCATE TABLE dead_letters, check_results, ingest_requests, monitor_state, "
+    "TRUNCATE TABLE stream_events, processed_events, outbox, incident_updates, incidents, "
+    "monitor_vantage_state, dead_letters, check_results, ingest_requests, monitor_state, "
     "monitors, api_keys RESTART IDENTITY CASCADE"
 )
 

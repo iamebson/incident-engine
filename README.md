@@ -10,11 +10,11 @@ engineering that CRUD apps never touch: event-driven ingestion, idempotency,
 concurrency control, background workers, real-time fan-out, and cloud deployment
 with infrastructure as code.
 
-> **Status: Milestones 0–2 of 11 complete.** Ingestion, storage, monitor CRUD, the
-> public status endpoint, and the background scheduler/prober pool are built and
-> tested. Incidents, real-time streaming, alerting, and the AWS/Terraform
-> deployment are planned — see [PLAN.md](PLAN.md) for the full architecture and
-> milestone breakdown.
+> **Status: Milestones 0–3 of 11 complete.** Ingestion, storage, monitor CRUD, the
+> public status endpoint, the scheduler/prober pool, incidents with a timeline,
+> multi-vantage quorum, and the transactional outbox are built and tested.
+> Real-time streaming, alerting, and the AWS/Terraform deployment are planned —
+> see [PLAN.md](PLAN.md) for the full architecture and milestone breakdown.
 
 ---
 
@@ -90,6 +90,8 @@ Arguments for and against the choices that matter are recorded as ADRs in
 - [ADR 0004](docs/adr/0004-free-tier-first-aws-lab-second.md) — free-tier hosting first, AWS as a time-boxed lab
 - [ADR 0005](docs/adr/0005-scheduler-state-on-monitor-state.md) — the scheduler queue lives on `monitor_state`; no separate job table
 - [ADR 0006](docs/adr/0006-probe-failures-are-data.md) — a failed probe is data; only *execution* failures are retried
+- [ADR 0007](docs/adr/0007-multi-vantage-quorum.md) — per-vantage evaluation, aggregated by quorum
+- [ADR 0008](docs/adr/0008-transactional-outbox.md) — the transactional outbox for incident events
 
 ---
 
@@ -193,6 +195,12 @@ Every submitted check is accounted for exactly once:
 | `GET` | `/api/v1/monitors/{id}/series` | `read` | Bucketed uptime/latency series |
 | `GET` | `/api/v1/monitors/{id}/uptime` | `read` | Rolling uptime percentage |
 | `GET` | `/api/v1/monitors/{id}/checks` | `read` | Recent raw samples |
+| `GET` | `/api/v1/incidents` | `read` | List incidents (`active_only`) |
+| `POST` | `/api/v1/incidents` | `admin` | Declare an incident manually |
+| `GET` | `/api/v1/incidents/{id}` | `read` | Incident with its full timeline |
+| `POST` | `/api/v1/incidents/{id}/updates` | `admin` | Post a timeline update |
+| `POST` | `/api/v1/incidents/{id}/acknowledge` | `admin` | Acknowledge |
+| `POST` | `/api/v1/incidents/{id}/resolve` | `admin` | Resolve |
 | `GET` | `/api/v1/public/status` | — | Public status page payload |
 | `GET` | `/healthz` | — | Liveness + database readiness |
 
@@ -235,6 +243,37 @@ after `PROBE_MAX_ATTEMPTS`. See [ADR 0006](docs/adr/0006-probe-failures-are-data
 rather than completion time, so a 60-second monitor stays 60 seconds forever. If
 the worker was down, it snaps forward instead of firing the whole backlog at a
 target that may be down precisely because it is overloaded.
+
+---
+
+## Incidents and quorum
+
+When a monitor's aggregate status enters DOWN, an incident opens with a timeline
+entry; when it leaves DOWN, the incident resolves. Removing the cause is enough —
+nobody has to close the loop by hand.
+
+```bash
+curl -s "http://127.0.0.1:8000/api/v1/incidents?active_only=true" -H "X-API-Key: $IE_KEY"
+curl -s "$BASE/api/v1/public/status"     # active incidents are public too
+python -m incident_engine.cli relay-once  # publish pending outbox events
+```
+
+**One open incident per monitor** is a partial unique index in the database, not a
+convention in application code. Two workers that both decide to open an incident
+cannot both succeed.
+
+**Each vantage keeps its own opinion.** With `quorum_required = 2`, a monitor goes
+DOWN only when two independent vantages agree, so one vantage's network problem
+cannot page anyone. With the default of 1, behaviour is exactly single-vantage.
+Critically, when fewer vantages have reported than the quorum demands, the status
+is **left unchanged** — absence of evidence is not evidence of health, and
+clearing an incident because a reporter went quiet is the worst failure mode
+available. See [ADR 0007](docs/adr/0007-multi-vantage-quorum.md).
+
+**Events leave the database through an outbox.** The incident and its event commit
+in one transaction, so an event can neither be lost nor invented; a relay then
+publishes it and consumers deduplicate. See
+[ADR 0008](docs/adr/0008-transactional-outbox.md).
 
 ---
 
@@ -294,7 +333,8 @@ docs/adr/          architecture decision records
 | M0 | Repo scaffold, tooling, CI, ADRs | ✅ |
 | M1 | Ingest, storage, monitors, public status | ✅ |
 | M2 | Scheduler + prober pool (leases, retries, DLQ) | ✅ |
-| M3 | Detection state machine, incidents, transactional outbox | next |
+| M3 | Incidents, multi-vantage quorum, transactional outbox | ✅ |
+| M4 | Real-time: SSE with `Last-Event-ID` replay, WebSocket war room | next |
 | M3 | Detection state machine, incidents, transactional outbox | planned |
 | M4 | Real-time: SSE with `Last-Event-ID` replay, WebSocket war room | planned |
 | M5 | Alerting + escalation (email/Slack/webhook, dedup) | planned |

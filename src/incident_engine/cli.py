@@ -62,6 +62,9 @@ def _build_parser() -> argparse.ArgumentParser:
     dead_letters = sub.add_parser("dead-letters", help="List recent dead letters")
     dead_letters.add_argument("--limit", type=int, default=20)
 
+    relay = sub.add_parser("relay-once", help="Publish pending outbox events once and exit")
+    relay.add_argument("--limit", type=int, default=100)
+
     sub.add_parser("whoami", help="Print the resolved configuration")
     return parser
 
@@ -183,6 +186,24 @@ async def _dead_letters(limit: int) -> int:
     return 0
 
 
+async def _relay_once(limit: int) -> int:
+    from incident_engine.services.outbox import pending_count, relay_once
+
+    settings = get_settings()
+    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            published = await relay_once(session, limit=limit)
+            await session.commit()
+            remaining = await pending_count(session)
+    finally:
+        await engine.dispose()
+
+    print(f"published: {published}")
+    print(f"still pending: {remaining}")
+    return 0
+
+
 async def _whoami() -> int:
     settings = get_settings()
     engine = create_async_engine(settings.database_url, poolclass=NullPool)
@@ -208,6 +229,8 @@ async def _dispatch(args: argparse.Namespace) -> int:
         return await _probe_once(args.limit, args.owner)
     if args.command == "dead-letters":
         return await _dead_letters(args.limit)
+    if args.command == "relay-once":
+        return await _relay_once(args.limit)
     if args.command == "whoami":
         return await _whoami()
     raise AssertionError(f"unhandled command: {args.command}")
