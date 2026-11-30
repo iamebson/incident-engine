@@ -22,16 +22,20 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.3",
-    "pytest-asyncio>=0.24",
-    "ruff>=0.8",
-    "mypy>=1.13",
+    "pytest>=8.3,<10",
+    "pytest-asyncio>=0.24,<2",
+    # Pinned exactly, deliberately. `ruff format --check` and `mypy` are CI
+    # gates, so a patch release landing between "verified locally" and "ran in
+    # CI" turns a green pipeline red for reasons that have nothing to do with
+    # the code. Bump these deliberately, in their own commit.
+    "ruff==0.17.6",
+    "mypy==2.4.1",
     "hatchling>=1.27",
     # Real PostgreSQL with no Docker requirement. Docker Compose is the
     # documented default for development; this is the fallback for machines
     # that cannot run containers, and it is what the test suite uses when
     # TEST_DATABASE_URL is not set. Bundles actual PostgreSQL binaries.
-    "embedded-postgres>=18.0.0",
+    "embedded-postgres>=18.0.0,<19",
 ]
 
 [project.scripts]
