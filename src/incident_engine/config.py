@@ -98,6 +98,18 @@ class Settings(BaseSettings):
     # resynchronise; it rejoins with Last-Event-ID and replay fills the gap.
     sse_subscriber_queue_size: int = 256
 
+    # ── Alerting (M5) ────────────────────────────────────────────────────────
+    alert_timeout_seconds: float = 10.0
+    # Attempts includes the first try, so 4 means "initial + 3 retries".
+    alert_max_attempts: int = 4
+    alert_dispatch_batch_size: int = 20
+    # A delivery is reserved for this long while it is being sent. If the
+    # dispatcher dies mid-send, the row becomes claimable again after this.
+    alert_claim_seconds: int = 60
+    # Delays between alert retries, in seconds, indexed by attempt.
+    alert_backoff_seconds: float = 5.0
+    alert_backoff_cap_seconds: float = 300.0
+
     # CORS: the static frontend is served from a different origin.
     # `NoDecode` stops pydantic-settings from JSON-decoding the raw environment
     # value before our validator sees it, which is what allows the friendlier

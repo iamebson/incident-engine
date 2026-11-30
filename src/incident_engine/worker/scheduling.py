@@ -1,13 +1,12 @@
 """Scheduling policy and lease-based claiming.
 
-Everything in the first half of this file is a pure function — retry backoff and
+Everything in the first half of this file is a pure function â€” retry backoff and
 drift correction are the two places where an off-by-one becomes a production
 incident (literally), so they are testable without a database.
 """
 
 from __future__ import annotations
 
-import random
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -15,13 +14,14 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from incident_engine.backoff import backoff_delay
 from incident_engine.config import Settings
 from incident_engine.models import DeadLetter, Monitor, MonitorState
 from incident_engine.schemas import CheckIn
 from incident_engine.services.ingest import record_checks
 from incident_engine.worker.prober import ProbeOutcome
 
-# Postgres rejects a longer text value in `last_error`? No — it is TEXT. But
+# Postgres rejects a longer text value in `last_error`? No â€” it is TEXT. But
 # storing a megabyte of traceback in a row is rude; trim to something readable.
 _MAX_ERROR_LEN = 2000
 
@@ -35,43 +35,6 @@ class ClaimedMonitor:
     attempts: int
 
 
-def backoff_delay(
-    attempts: int,
-    *,
-    base_seconds: float,
-    cap_seconds: float,
-    rng: random.Random | None = None,
-) -> float:
-    """Exponential backoff with "equal jitter".
-
-    `attempts` is 1-based (the first retry is 1). The jittered value is always
-    between half and all of the nominal delay, which:
-      * guarantees forward progress (never a near-zero sleep), and
-      * spreads a herd of monitors that failed together across a window, instead
-        of retrying in lockstep and re-creating the spike that caused the failure.
-    """
-    if attempts < 1:
-        raise ValueError("attempts must be >= 1")
-    if base_seconds <= 0:
-        raise ValueError("base_seconds must be > 0")
-    if cap_seconds < base_seconds:
-        raise ValueError("cap_seconds must be >= base_seconds")
-
-    # Bound the exponent before it is used: the delay is capped anyway, and this
-    # keeps a pathological attempt count from computing 2**10000. The float base
-    # is deliberate — `int ** int` is typed `Any` (it may return a float for a
-    # negative exponent), which would silently propagate `Any` through the whole
-    # calculation.
-    exponent = min(attempts - 1, 32)
-    nominal = min(base_seconds * (2.0**exponent), cap_seconds)
-    half = nominal / 2.0
-    # Split rather than `rng or random`: the module and a Random instance have
-    # the same method but not the same type, and the union defeats type checking.
-    if rng is not None:
-        return half + rng.uniform(0.0, half)
-    return half + random.uniform(0.0, half)
-
-
 def next_run_after(
     scheduled_due: datetime,
     interval_seconds: int,
@@ -79,13 +42,13 @@ def next_run_after(
 ) -> datetime:
     """Compute the next scheduled run, without a catch-up storm.
 
-    On time, we advance from the *scheduled* time, not from the completion time —
+    On time, we advance from the *scheduled* time, not from the completion time â€”
     otherwise a probe that takes 300ms quietly turns a 60s monitor into a 60.3s
     monitor, and the drift compounds forever.
 
     If the worker was down and the computed time is already in the past, we snap
-    forward to `now + interval`. The alternative — firing every missed slot
-    immediately — produces a thundering herd against a target that may be down
+    forward to `now + interval`. The alternative â€” firing every missed slot
+    immediately â€” produces a thundering herd against a target that may be down
     precisely because it is overloaded.
     """
     if interval_seconds <= 0:
@@ -198,7 +161,7 @@ async def complete_probe(
 ) -> None:
     """Record a completed probe and hand the monitor back to the schedule.
 
-    Any completed probe — success, timeout, connection refusal — is recorded and
+    Any completed probe â€” success, timeout, connection refusal â€” is recorded and
     resets the execution-retry counter. It is *data*, and the detection layer
     decides what it means.
     """
@@ -245,7 +208,7 @@ async def record_execution_failure(
     """Record that *we* failed to execute this probe. Returns True if dead-lettered.
 
     Not to be confused with a failed probe. This path is for bugs, misconfiguration,
-    and broken infrastructure — the cases where retrying is the correct response.
+    and broken infrastructure â€” the cases where retrying is the correct response.
     """
     moment = now or datetime.now(UTC)
     attempts = claim.attempts + 1

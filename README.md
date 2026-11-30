@@ -10,12 +10,12 @@ engineering that CRUD apps never touch: event-driven ingestion, idempotency,
 concurrency control, background workers, real-time fan-out, and cloud deployment
 with infrastructure as code.
 
-> **Status: Milestones 0–4 of 11 complete.** Ingestion, storage, monitor CRUD, the
+> **Status: Milestones 0–5 of 11 complete.** Ingestion, storage, monitor CRUD, the
 > public status endpoint, the scheduler/prober pool, incidents with a timeline,
-> multi-vantage quorum, the transactional outbox, and real-time streaming (SSE with
-> resume, WebSocket) are built and tested. Alerting and the AWS/Terraform
-> deployment are planned — see [PLAN.md](PLAN.md) for the full architecture and
-> milestone breakdown.
+> multi-vantage quorum, the transactional outbox, real-time streaming (SSE with
+> resume, WebSocket), and alerting with multi-step escalation are built and tested.
+> The frontend and the AWS/Terraform deployment are planned — see
+> [PLAN.md](PLAN.md) for the full architecture and milestone breakdown.
 
 ---
 
@@ -94,6 +94,7 @@ Arguments for and against the choices that matter are recorded as ADRs in
 - [ADR 0007](docs/adr/0007-multi-vantage-quorum.md) — per-vantage evaluation, aggregated by quorum
 - [ADR 0008](docs/adr/0008-transactional-outbox.md) — the transactional outbox for incident events
 - [ADR 0009](docs/adr/0009-sse-websocket-and-backplane.md) — SSE for the public page, WebSocket for the war room, and the fan-out backplane
+- [ADR 0010](docs/adr/0010-escalation-as-data.md) — escalation is data, not timers; claim before you send
 
 ---
 
@@ -207,6 +208,12 @@ Every submitted check is accounted for exactly once:
 | `GET` | `/api/v1/public/stream` | — | Live SSE stream, resumes via `Last-Event-ID` |
 | `WS` | `/api/v1/ws` | API key | War-room live feed |
 | `GET` | `/api/v1/stream/stats` | — | Fan-out diagnostics |
+| `POST` | `/api/v1/alert-channels` | `admin` | Create a Slack/Discord/webhook/email channel |
+| `GET` | `/api/v1/alert-channels` | `read` | List channels (config is never echoed back) |
+| `DELETE` | `/api/v1/alert-channels/{id}` | `admin` | Delete a channel |
+| `POST` | `/api/v1/escalation-policies` | `admin` | Policy with ordered steps |
+| `GET` | `/api/v1/escalation-policies` | `read` | List policies with their steps |
+| `GET` | `/api/v1/alert-deliveries` | `read` | Delivery ledger (`incident_id`, `limit`) |
 | `GET` | `/healthz` | — | Liveness + database readiness |
 
 ---
@@ -229,7 +236,14 @@ python -m incident_engine.cli probe-once --limit 5
 
 # inspect anything that exhausted its retries
 python -m incident_engine.cli dead-letters
+
+# send any alert deliveries that are due around now, then exit
+python -m incident_engine.cli dispatch-once
 ```
+
+One worker loop does all three jobs — claim/probe monitors, relay the outbox to
+the backplane, and dispatch due alerts — so there is a single process to run,
+supervise, and scale.
 
 **How claiming works.** Due rows are selected and leased in a single statement
 using `FOR UPDATE SKIP LOCKED`, so N workers contend without blocking and without
@@ -324,6 +338,59 @@ configuration, not a refactor.
 
 ---
 
+## Alerting and escalation
+
+When an incident opens, the matching escalation policy is materialised into
+scheduled deliveries. A worker claims whatever is due and sends it.
+
+```bash
+# a channel: Slack, Discord, generic webhook (HMAC-signed), or email
+curl -sX POST http://127.0.0.1:8000/api/v1/alert-channels \
+  -H "X-API-Key: $IE_KEY" -H 'Content-Type: application/json' \
+  -d '{"name":"#oncall","kind":"slack","config":{"webhook_url":"https://hooks.slack.com/..."}}'
+
+# page on-call immediately, escalate to the lead after 5 minutes
+curl -sX POST http://127.0.0.1:8000/api/v1/escalation-policies \
+  -H "X-API-Key: $IE_KEY" -H 'Content-Type: application/json' \
+  -d '{"name":"default","steps":[
+        {"channel_id":"<uuid>","delay_seconds":0},
+        {"channel_id":"<uuid>","delay_seconds":300}
+      ]}'
+
+# send everything that is due, once
+python -m incident_engine.cli dispatch-once
+```
+
+**Escalation is rows, not timers.** A step becomes an `alert_deliveries` row with
+a `due_at`; the worker claims due rows the same way it claims monitors. An
+in-memory timer would page nobody after a restart, and a restart is exactly what
+happens during the incident you want to be paged about. See
+[ADR 0010](docs/adr/0010-escalation-as-data.md).
+
+**Duplicate pages are a database constraint.** `dedup_key` — incident, step,
+channel — is unique, and scheduling is `ON CONFLICT DO NOTHING`. Evaluation runs
+on every sample; without this, five samples would mean five pages.
+
+**Claim, commit, then send.** The dispatcher marks a delivery `sending` and
+extends its `due_at` in a short transaction, commits, and only then makes the
+network call. Sending inside the transaction would hold locks for the channel's
+full timeout; a crash mid-send leaves a claim that expires and retries instead of
+a row stuck forever.
+
+**A 4xx is not retried.** It means we sent something the provider rejected —
+retrying burns the delivery's attempts on a permanent error. Only timeouts, 5xx,
+408, and 429 are retried, with jittered backoff, then dead-lettered.
+
+**Resolution cancels the rest.** Otherwise a two-minute incident still pages the
+secondary ten minutes later, which is the difference between an escalation policy
+and a nuisance.
+
+**Email goes over an HTTP API, not SMTP.** Render's free tier blocks outbound
+ports 25/465/587; an SMTP implementation would work locally and fail silently in
+the deployment it targets.
+
+---
+
 ## Testing
 
 ```bash
@@ -361,11 +428,17 @@ src/incident_engine/
   models.py        SQLAlchemy models, incl. the partitioned time series
   schemas.py       Pydantic HTTP contract
   detection.py     Pure state machine — no I/O
+  backoff.py       Jittered exponential backoff, shared by worker and alerting
   partitions.py    Monthly partition math and maintenance
   security.py      API-key minting and keyed hashing
   deps.py          Auth dependency + scope enforcement
-  cli.py           create-key, ensure-partitions, whoami
-  api/v1/          checks, monitors, public routers
+  cli.py           create-key, ensure-partitions, probe-once, relay-once,
+                   dispatch-once, dead-letters, whoami
+  api/v1/          checks, monitors, incidents, alerts, public, stream routers
+  services/        ingest, evaluation, outbox, alerting (all DB-facing logic)
+  worker/          prober, scheduling, runner
+  realtime/        backplane abstraction (in-process and Redis)
+  alerts/          per-provider adapters (Slack, Discord, webhook, email)
 migrations/        Alembic (async)
 tests/             unit + integration tiers
 docs/adr/          architecture decision records
@@ -382,11 +455,8 @@ docs/adr/          architecture decision records
 | M2 | Scheduler + prober pool (leases, retries, DLQ) | ✅ |
 | M3 | Incidents, multi-vantage quorum, transactional outbox | ✅ |
 | M4 | Real-time: SSE with `Last-Event-ID` replay, WebSocket war room | ✅ |
-| M5 | Alerting + escalation (email/Slack/webhook, dedup) | next |
-| M3 | Detection state machine, incidents, transactional outbox | planned |
-| M4 | Real-time: SSE with `Last-Event-ID` replay, WebSocket war room | planned |
-| M5 | Alerting + escalation (email/Slack/webhook, dedup) | planned |
-| M6 | Frontend: status page + war room | planned |
+| M5 | Alerting + escalation (Slack/Discord/webhook/email, dedup, retries) | ✅ |
+| M6 | Frontend: status page + war room | next |
 | M7 | GitHub Actions deploy correlation | planned |
 | M8 | Zero-cost public deployment + hardening | planned |
 | M9 | AWS deployment with Terraform, LocalStack, cost guardrails | planned |

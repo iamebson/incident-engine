@@ -505,3 +505,144 @@ class StreamEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         TZDateTime, nullable=False, server_default=func.now()
     )
+
+
+# ─────────────────────────────── alerting (M5) ───────────────────────────────
+
+CHANNEL_KINDS = ("slack", "discord", "webhook", "email")
+DELIVERY_STATUSES = ("pending", "sending", "sent", "dead", "cancelled")
+
+
+class AlertChannel(Base):
+    """A configured destination: a Slack webhook, an email endpoint, and so on.
+
+    `config` holds the kind-specific payload (webhook URL, recipient, signing
+    secret). It is JSONB because channel types differ wildly and a column per
+    variant would be a schema change per integration.
+    """
+
+    __tablename__ = "alert_channels"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('slack','discord','webhook','email')", name="ck_alert_channels_kind"
+        ),
+        Index("ix_alert_channels_active", "is_active"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    org_id: Mapped[uuid.UUID | None] = mapped_column(PgUUID(as_uuid=True), index=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    config: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class EscalationPolicy(Base):
+    """Ordered steps to notify. `monitor_id` NULL means "the default policy"."""
+
+    __tablename__ = "escalation_policies"
+    __table_args__ = (Index("ix_escalation_policies_monitor", "monitor_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    org_id: Mapped[uuid.UUID | None] = mapped_column(PgUUID(as_uuid=True), index=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    monitor_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("monitors.id", ondelete="CASCADE")
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now()
+    )
+
+
+class EscalationStep(Base):
+    """One rung of the ladder: wait `delay_seconds`, then notify `channel_id`."""
+
+    __tablename__ = "escalation_steps"
+    __table_args__ = (
+        UniqueConstraint("policy_id", "step_index", name="uq_escalation_steps_order"),
+        CheckConstraint("delay_seconds >= 0", name="ck_escalation_steps_delay_nonneg"),
+        CheckConstraint("step_index >= 0", name="ck_escalation_steps_index_nonneg"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    policy_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("escalation_policies.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    step_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    delay_seconds: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    channel_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("alert_channels.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+
+class AlertDelivery(Base):
+    """One notification attempt, and the escalation schedule itself.
+
+    Escalation is expressed as `due_at` rows rather than in-memory timers, so a
+    restart does not lose a pending page. `dedup_key` is unique, which makes
+    "schedule this incident's alerts" idempotent: evaluating the same monitor
+    twice cannot produce two pages.
+
+    `status` doubles as a claim: a dispatcher sets `sending` and pushes `due_at`
+    forward before doing network I/O, so a crash mid-send leaves a row that
+    becomes claimable again instead of one that is stuck forever.
+    """
+
+    __tablename__ = "alert_deliveries"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending','sending','sent','dead','cancelled')",
+            name="ck_alert_deliveries_status",
+        ),
+        CheckConstraint("attempts >= 0", name="ck_alert_deliveries_attempts_nonneg"),
+        Index(
+            "ix_alert_deliveries_due",
+            "due_at",
+            postgresql_where=text("status IN ('pending','sending')"),
+        ),
+        Index("ix_alert_deliveries_incident", "incident_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    incident_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False
+    )
+    channel_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("alert_channels.id", ondelete="CASCADE"), nullable=False
+    )
+    step_index: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    # f"{incident_id}:{step_index}:{channel_id}" — the idempotency guarantee.
+    dedup_key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'pending'")
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    due_at: Mapped[datetime] = mapped_column(TZDateTime, nullable=False, server_default=func.now())
+    sent_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    last_error: Mapped[str | None] = mapped_column(Text)
+
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now(), onupdate=func.now()
+    )

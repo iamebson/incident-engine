@@ -29,6 +29,7 @@ from incident_engine.config import Settings, get_settings
 from incident_engine.db import get_session_factory
 from incident_engine.logging_setup import configure_logging
 from incident_engine.realtime import get_backplane
+from incident_engine.services.alerting import dispatch_once
 from incident_engine.services.outbox import relay_once
 from incident_engine.worker.prober import probe_monitor
 from incident_engine.worker.scheduling import (
@@ -67,6 +68,7 @@ class Worker:
             "failed": 0,
             "dead_lettered": 0,
             "published": 0,
+            "alerts_sent": 0,
         }
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -200,11 +202,28 @@ class Worker:
         self.stats["published"] += outcome.published
         return outcome.published
 
+    async def dispatch_alerts(self) -> int:
+        """Send any alert deliveries that have come due."""
+        client = await self._http()
+        outcome = await dispatch_once(client, settings=self.settings)
+        self.stats["alerts_sent"] += outcome.sent
+        if outcome.claimed:
+            log.info(
+                "alerts.dispatched",
+                claimed=outcome.claimed,
+                sent=outcome.sent,
+                retrying=outcome.retrying,
+                dead=outcome.dead,
+                skipped=outcome.skipped,
+            )
+        return outcome.sent
+
     async def run_once(self) -> int:
-        """Claim and process one batch, then publish pending events."""
+        """Claim and process one batch, then publish events and send alerts."""
         claims = await self.claim()
         if not claims:
             await self.relay()
+            await self.dispatch_alerts()
             return 0
 
         self.stats["claimed"] += len(claims)
@@ -218,8 +237,11 @@ class Worker:
         # and commits its own transaction, so a rollback is local to one probe.
         await asyncio.gather(*(_guarded(claim) for claim in claims), return_exceptions=True)
 
-        # Relay after the probes so their events go out in the same iteration.
+        # Relay after the probes so their events go out in the same iteration,
+        # then send alerts. Order matters: relay must commit before an alert can
+        # reference an incident a subscriber has not yet been told about.
         await self.relay()
+        await self.dispatch_alerts()
         return len(claims)
 
     async def _sleep_until_idle(self) -> None:

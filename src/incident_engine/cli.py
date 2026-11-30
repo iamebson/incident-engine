@@ -4,6 +4,7 @@
     python -m incident_engine.cli ensure-partitions
     python -m incident_engine.cli probe-once --limit 5
     python -m incident_engine.cli dead-letters
+    python -m incident_engine.cli dispatch-once
 
 Uses its own short-lived engine for the administrative commands so they work
 without starting the web server. `probe-once` is the exception: it drives the
@@ -18,6 +19,7 @@ import os
 import sys
 from collections.abc import Sequence
 
+import httpx
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -64,6 +66,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     relay = sub.add_parser("relay-once", help="Publish pending outbox events once and exit")
     relay.add_argument("--limit", type=int, default=100)
+
+    dispatch = sub.add_parser("dispatch-once", help="Send all due alert deliveries once and exit")
+    dispatch.add_argument(
+        "--limit", type=int, default=50, help="Maximum deliveries to claim (default: 50)"
+    )
 
     sub.add_parser("whoami", help="Print the resolved configuration")
     return parser
@@ -204,6 +211,22 @@ async def _relay_once(limit: int) -> int:
     return 0
 
 
+async def _dispatch_once(limit: int) -> int:
+    from incident_engine.services.alerting import dispatch_once
+
+    settings = get_settings()
+    # A short timeout: an undeliverable channel should fail fast and be retried
+    # later by the worker, not hold this process open.
+    async with httpx.AsyncClient(timeout=settings.alert_timeout_seconds) as client:
+        outcome = await dispatch_once(client, settings=settings)
+    print(f"claimed  : {outcome.claimed}")
+    print(f"sent     : {outcome.sent}")
+    print(f"retrying : {outcome.retrying}")
+    print(f"dead     : {outcome.dead}")
+    print(f"skipped  : {outcome.skipped}")
+    return 0
+
+
 async def _whoami() -> int:
     settings = get_settings()
     engine = create_async_engine(settings.database_url, poolclass=NullPool)
@@ -231,6 +254,8 @@ async def _dispatch(args: argparse.Namespace) -> int:
         return await _dead_letters(args.limit)
     if args.command == "relay-once":
         return await _relay_once(args.limit)
+    if args.command == "dispatch-once":
+        return await _dispatch_once(args.limit)
     if args.command == "whoami":
         return await _whoami()
     raise AssertionError(f"unhandled command: {args.command}")

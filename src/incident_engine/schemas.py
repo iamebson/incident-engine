@@ -353,3 +353,89 @@ class PublicIncident(BaseModel):
     opened_at: datetime
     resolved_at: datetime | None
     monitor_name: str | None
+
+
+# ─────────────────────────────── alerting ───────────────────────────────
+
+ChannelKind = Literal["slack", "discord", "webhook", "email"]
+
+
+class AlertChannelCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    kind: ChannelKind
+    config: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _config_matches_kind(self) -> AlertChannelCreate:
+        required: dict[str, tuple[str, ...]] = {
+            "slack": ("webhook_url",),
+            "discord": ("webhook_url",),
+            "webhook": ("url",),
+            "email": ("endpoint", "to"),
+        }
+        missing = [key for key in required[self.kind] if not self.config.get(key)]
+        if missing:
+            raise ValueError(f"a {self.kind} channel requires config key(s): {', '.join(missing)}")
+        return self
+
+
+class AlertChannelOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    name: str
+    kind: str
+    is_active: bool
+    created_at: datetime
+    # `config` is deliberately absent from the response: it holds webhook URLs and
+    # signing secrets, and echoing secrets back on every list is how they leak.
+
+
+class EscalationStepIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    channel_id: uuid.UUID
+    delay_seconds: int = Field(default=0, ge=0, le=86_400)
+
+
+class EscalationPolicyCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    monitor_id: uuid.UUID | None = None
+    steps: list[EscalationStepIn] = Field(min_length=1, max_length=20)
+
+
+class EscalationStepOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    step_index: int
+    delay_seconds: int
+    channel_id: uuid.UUID
+
+
+class EscalationPolicyOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    name: str
+    monitor_id: uuid.UUID | None
+    is_active: bool
+    steps: list[EscalationStepOut] = Field(default_factory=list)
+
+
+class AlertDeliveryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    incident_id: uuid.UUID
+    channel_id: uuid.UUID
+    step_index: int
+    status: str
+    attempts: int
+    due_at: datetime
+    sent_at: datetime | None
+    last_error: str | None

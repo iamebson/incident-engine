@@ -29,6 +29,7 @@ from incident_engine.models import (
     MonitorState,
     MonitorVantageState,
 )
+from incident_engine.services.alerting import cancel_for_incident, schedule_for_incident
 from incident_engine.services.outbox import emit
 
 
@@ -196,6 +197,11 @@ async def _open_incident(
             "reporting": reporting,
         },
     )
+
+    # Materialise the escalation ladder as due-times. Idempotent by dedup_key, so
+    # a second evaluation of the same incident cannot page twice.
+    await schedule_for_incident(session, incident=incident, monitor=monitor, now=now)
+
     return incident.id
 
 
@@ -243,4 +249,9 @@ async def _resolve_incident(
             "is_public": incident.is_public,
         },
     )
+
+    # Stop the escalation ladder. Without this, an incident that recovers in two
+    # minutes still pages the secondary on-call ten minutes later.
+    await cancel_for_incident(session, incident_id=incident.id, now=now)
+
     return incident.id
