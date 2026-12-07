@@ -318,6 +318,10 @@ class IncidentOut(BaseModel):
 
 class IncidentWithUpdates(IncidentOut):
     updates: list[IncidentUpdateOut] = Field(default_factory=list)
+    # Deploys correlated with this incident: ones that caused it, and ones that
+    # happened while it was open — which is usually the first thing an engineer
+    # wants to know.
+    deploys: list[DeployOut] = Field(default_factory=list)
 
 
 class IncidentCreate(BaseModel):
@@ -393,6 +397,86 @@ class PublicUptimeOut(BaseModel):
     window_end: date
     uptime_pct: float | None
     series: list[PublicUptimeDay]
+
+
+# ─────────────────────────────── deploys (M7) ───────────────────────────────
+
+DeployStatus = Literal["started", "succeeded", "failed", "cancelled"]
+
+
+class DeployIn(BaseModel):
+    """A deployment event, as posted by a CI workflow.
+
+    Deliberately close to what GitHub Actions already knows, so the workflow is a
+    `curl` with a handful of `${{ }}` substitutions rather than a mapping layer.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str = Field(min_length=1, max_length=200)
+    # Defaults to the repo name; a monorepo sets it per service.
+    service: str | None = Field(default=None, max_length=200)
+    environment: str = Field(default="production", min_length=1, max_length=80)
+    sha: str = Field(min_length=7, max_length=64)
+    ref: str | None = Field(default=None, max_length=200)
+    status: DeployStatus
+    actor: str | None = Field(default=None, max_length=120)
+    workflow: str | None = Field(default=None, max_length=200)
+    run_id: str | None = Field(default=None, max_length=64)
+    run_url: str | None = None
+    monitor_id: uuid.UUID | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+    @field_validator("run_url")
+    @classmethod
+    def _check_run_url(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_http_url(value)
+
+    @field_validator("started_at", "finished_at")
+    @classmethod
+    def _aware(cls, value: datetime | None) -> datetime | None:
+        return None if value is None else _require_aware(value, "timestamp")
+
+    @model_validator(mode="after")
+    def _finished_after_started(self) -> DeployIn:
+        if self.started_at and self.finished_at and self.finished_at < self.started_at:
+            raise ValueError("finished_at must not be before started_at")
+        return self
+
+
+class DeployOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    repo: str
+    service: str
+    environment: str
+    sha: str
+    ref: str | None
+    status: str
+    actor: str | None
+    workflow: str | None
+    run_id: str
+    run_url: str | None
+    monitor_id: uuid.UUID | None
+    incident_id: uuid.UUID | None
+    started_at: datetime | None
+    finished_at: datetime | None
+    duration_seconds: int | None
+    created_at: datetime
+
+
+class DeployIngestResult(BaseModel):
+    """What the caller gets back: useful for a workflow log, not just 204."""
+
+    deploy: DeployOut
+    # False when this run_id already existed — the workflow may post "started"
+    # and then "succeeded" for the same deploy.
+    created: bool
+    incident_id: uuid.UUID | None
+    # True only when *this* call opened an incident.
+    incident_opened: bool
 
 
 # ─────────────────────────────── alerting ───────────────────────────────

@@ -62,10 +62,23 @@ async def _trigger_incident(client, api_key: str) -> dict:
 
 
 async def _max_seq() -> int:
+    """Highest sequence number on the *public* channel.
+
+    Since M7 a public event is written twice — once to `internal` for the war
+    room, once to `status` for anonymous subscribers — and `seq` is a single
+    global sequence. A public subscriber therefore resumes from the sequence of
+    its own `status` row, not from the global maximum, which is why this filters.
+    """
     from incident_engine.db import get_session_factory
+    from incident_engine.realtime import PUBLIC_CHANNEL
 
     async with get_session_factory()() as session:
-        return int(await session.scalar(text("SELECT coalesce(max(seq), 0) FROM stream_events")))
+        return int(
+            await session.scalar(
+                text("SELECT coalesce(max(seq), 0) FROM stream_events WHERE channel = :channel"),
+                {"channel": PUBLIC_CHANNEL},
+            )
+        )
 
 
 # ── pure helpers ────────────────────────────────────────────────────────────
@@ -168,12 +181,13 @@ async def test_stream_replays_events_after_last_event_id(client, api_key: str) -
     from incident_engine.api.v1.stream import _event_source
 
     await _trigger_incident(client, api_key)
-    assert await _max_seq() == 1
+    seq = await _max_seq()
+    assert seq >= 1
 
     stream = _event_source("0")
     try:
         replayed = await _next_frame(stream)
-        assert replayed.startswith("id: 1\n")
+        assert replayed.startswith(f"id: {seq}\n")
         assert "event: IncidentOpened" in replayed
 
         data_line = next(line for line in replayed.splitlines() if line.startswith("data: "))

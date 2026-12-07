@@ -507,6 +507,76 @@ class StreamEvent(Base):
     )
 
 
+# ─────────────────────────────── deploys (M7) ───────────────────────────────
+
+DEPLOY_STATUSES = ("started", "succeeded", "failed", "cancelled")
+
+
+class Deploy(Base):
+    """One deployment event, correlated with incidents.
+
+    Identity is `(repo, sha, environment, run_id)`, which is what makes a workflow
+    cheap to write: it may post "started" and then "succeeded" for the same run,
+    and the second call updates the first row rather than creating a second.
+
+    `run_id` is stored as an empty string when the caller omits it, because a
+    unique constraint does not deduplicate NULLs — and a silent duplicate deploy
+    is exactly the kind of thing this table exists to make impossible.
+    """
+
+    __tablename__ = "deploys"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('started','succeeded','failed','cancelled')", name="ck_deploys_status"
+        ),
+        UniqueConstraint("repo", "sha", "environment", "run_id", name="uq_deploys_identity"),
+        Index("ix_deploys_service_started", "service", desc("started_at")),
+        Index("ix_deploys_incident", "incident_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    org_id: Mapped[uuid.UUID | None] = mapped_column(PgUUID(as_uuid=True), index=True)
+
+    repo: Mapped[str] = mapped_column(String(200), nullable=False)
+    # What the deploy ships. Defaults to the repo name, but a monorepo needs to
+    # say "the api service", and correlation is by service.
+    service: Mapped[str] = mapped_column(String(200), nullable=False)
+    environment: Mapped[str] = mapped_column(
+        String(80), nullable=False, server_default=text("'production'")
+    )
+    sha: Mapped[str] = mapped_column(String(64), nullable=False)
+    ref: Mapped[str | None] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'started'")
+    )
+    actor: Mapped[str | None] = mapped_column(String(120))
+    workflow: Mapped[str | None] = mapped_column(String(200))
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False, server_default=text("''"))
+    run_url: Mapped[str | None] = mapped_column(Text)
+
+    # Optional explicit link to the component this deploy ships.
+    monitor_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("monitors.id", ondelete="SET NULL")
+    )
+    # SET NULL: the deploy is history and outlives the incident it was part of.
+    incident_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("incidents.id", ondelete="SET NULL")
+    )
+
+    started_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(TZDateTime)
+    duration_seconds: Mapped[int | None] = mapped_column(Integer)
+
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZDateTime, nullable=False, server_default=func.now()
+    )
+
+
 # ─────────────────────────────── alerting (M5) ───────────────────────────────
 
 CHANNEL_KINDS = ("slack", "discord", "webhook", "email")

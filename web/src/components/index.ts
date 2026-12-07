@@ -1,5 +1,6 @@
 export { Button, Banner } from "./Button";
 export { Card, EmptyState, Spinner } from "./Card";
+export { DeployList } from "./DeployList";
 export { Field } from "./Field";
 export { IncidentTimeline } from "./IncidentTimeline";
 export type { TimelineEntry } from "./IncidentTimeline";

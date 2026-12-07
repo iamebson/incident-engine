@@ -21,6 +21,7 @@ import {
   Banner,
   Button,
   Card,
+  DeployList,
   EmptyState,
   Field,
   IncidentTimeline,
@@ -323,6 +324,8 @@ function IncidentDetail({
         {error !== null ? <Banner tone="error">{error}</Banner> : null}
 
         <IncidentTimeline updates={incident.updates} />
+
+        <DeployList deploys={incident.deploys} />
 
         {open ? (
           <PostUpdate

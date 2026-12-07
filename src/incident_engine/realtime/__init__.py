@@ -21,6 +21,14 @@ from incident_engine.config import get_settings
 # reader must treat it as "you have missed events; reconnect and replay".
 RESYNC: Any = object()
 
+# Stream channels. This split is a security boundary, not a routing preference:
+# `status` is replicated to anonymous SSE subscribers, `internal` carries
+# everything and backs the authenticated war room. Conflating them published
+# private incidents — titles, impacts, internal notes — to anyone who opened the
+# public stream.
+PUBLIC_CHANNEL = "status"
+INTERNAL_CHANNEL = "internal"
+
 
 class Subscription(Protocol):
     """A live feed of published payloads for one channel."""

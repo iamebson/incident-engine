@@ -118,6 +118,7 @@ async def seed(database_url: str) -> str:
         AlertDelivery,
         ApiKey,
         CheckResult,
+        Deploy,
         EscalationPolicy,
         EscalationStep,
         Incident,
@@ -317,6 +318,45 @@ async def seed(database_url: str) -> str:
                         body="A saturated queue cleared after we increased worker concurrency.",
                         author="api:operator",
                         created_at=now - timedelta(days=40, minutes=50),
+                    ),
+                ]
+            )
+
+            # Deploys correlated with the open incident: the one that caused it,
+            # and a later successful one — the first thing an engineer checks.
+            session.add_all(
+                [
+                    Deploy(
+                        repo="acme/pipeline",
+                        service="data-pipeline",
+                        environment="production",
+                        sha="9f3c2b1a4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f90",
+                        ref="main",
+                        status="failed",
+                        actor="octocat",
+                        workflow="deploy.yml",
+                        run_id="8842",
+                        run_url="https://github.com/acme/pipeline/actions/runs/8842",
+                        incident_id=active.id,
+                        started_at=now - timedelta(hours=3, minutes=20),
+                        finished_at=now - timedelta(hours=3, minutes=12),
+                        duration_seconds=480,
+                    ),
+                    Deploy(
+                        repo="acme/pipeline",
+                        service="data-pipeline",
+                        environment="production",
+                        sha="1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9012",
+                        ref="main",
+                        status="succeeded",
+                        actor="octocat",
+                        workflow="deploy.yml",
+                        run_id="8843",
+                        run_url="https://github.com/acme/pipeline/actions/runs/8843",
+                        incident_id=active.id,
+                        started_at=now - timedelta(minutes=42),
+                        finished_at=now - timedelta(minutes=38),
+                        duration_seconds=240,
                     ),
                 ]
             )

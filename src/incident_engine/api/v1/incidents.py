@@ -20,6 +20,7 @@ from incident_engine.db import get_session
 from incident_engine.deps import require_scope
 from incident_engine.models import ApiKey, Incident, IncidentUpdate, Monitor
 from incident_engine.schemas import (
+    DeployOut,
     IncidentCreate,
     IncidentOut,
     IncidentUpdateCreate,
@@ -27,6 +28,7 @@ from incident_engine.schemas import (
     IncidentWithUpdates,
 )
 from incident_engine.services.alerting import cancel_for_incident
+from incident_engine.services.deploys import deploys_for_incident
 from incident_engine.services.outbox import emit
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
@@ -47,9 +49,13 @@ async def _with_updates(session: AsyncSession, incident: Incident) -> IncidentWi
             .order_by(IncidentUpdate.created_at, IncidentUpdate.id)
         )
     ).all()
+    # Deploys that caused this incident or landed while it was open: usually the
+    # first thing an engineer checks, so it belongs in the same response.
+    correlated = await deploys_for_incident(session, incident.id)
     return IncidentWithUpdates(
         **IncidentOut.model_validate(incident).model_dump(),
         updates=[IncidentUpdateOut.model_validate(update) for update in updates],
+        deploys=[DeployOut.model_validate(deploy) for deploy in correlated],
     )
 
 

@@ -10,13 +10,13 @@ engineering that CRUD apps never touch: event-driven ingestion, idempotency,
 concurrency control, background workers, real-time fan-out, and cloud deployment
 with infrastructure as code.
 
-> **Status: Milestones 0–6 of 11 complete.** Ingestion, storage, monitor CRUD, the
+> **Status: Milestones 0–7 of 11 complete.** Ingestion, storage, monitor CRUD, the
 > public status endpoint, the scheduler/prober pool, incidents with a timeline,
 > multi-vantage quorum, the transactional outbox, real-time streaming (SSE with
-> resume, WebSocket), alerting with multi-step escalation, and the frontend — a
-> live public status page, a war room, and an admin console — are built and tested.
-> The AWS/Terraform deployment is planned — see [PLAN.md](PLAN.md) for the full
-> architecture and milestone breakdown.
+> resume, WebSocket), alerting with multi-step escalation, the frontend — a live
+> public status page, a war room, and an admin console — and deploy correlation
+> are built and tested. The AWS/Terraform deployment is planned — see
+> [PLAN.md](PLAN.md) for the full architecture and milestone breakdown.
 
 ---
 
@@ -97,6 +97,8 @@ Arguments for and against the choices that matter are recorded as ADRs in
 - [ADR 0009](docs/adr/0009-sse-websocket-and-backplane.md) — SSE for the public page, WebSocket for the war room, and the fan-out backplane
 - [ADR 0010](docs/adr/0010-escalation-as-data.md) — escalation is data, not timers; claim before you send
 - [ADR 0011](docs/adr/0011-frontend-vite-and-serving.md) — Vite + React, hash routing, and serving the bundle from FastAPI
+- [ADR 0012](docs/adr/0012-deploy-correlation.md) — deploy correlation: deploys are records, failures are incidents
+- [ADR 0013](docs/adr/0013-public-and-internal-stream-channels.md) — two stream channels, because one channel was a privacy leak
 
 ---
 
@@ -227,6 +229,9 @@ Every submitted check is accounted for exactly once:
 | `GET` | `/api/v1/public/stream` | — | Live SSE stream, resumes via `Last-Event-ID` |
 | `WS` | `/api/v1/ws` | API key | War-room live feed |
 | `GET` | `/api/v1/stream/stats` | — | Fan-out diagnostics |
+| `POST` | `/api/v1/deploys` | `ingest` or HMAC | Record a deployment event |
+| `GET` | `/api/v1/deploys` | `read` | Deploy history (`service`, `environment`, `incident_id`) |
+| `GET` | `/api/v1/deploys/{id}` | `read` | One deploy |
 | `POST` | `/api/v1/alert-channels` | `admin` | Create a Slack/Discord/webhook/email channel |
 | `GET` | `/api/v1/alert-channels` | `read` | List channels (config is never echoed back) |
 | `DELETE` | `/api/v1/alert-channels/{id}` | `admin` | Delete a channel |
@@ -355,6 +360,15 @@ hub cannot reach a subscriber connected to a different process, and fails
 *silently* when you scale. The abstraction exists from the start so scaling out is
 configuration, not a refactor.
 
+**Two channels, because one was a privacy leak.** Public and internal events share
+one log but not one channel: `status` carries only events marked public and feeds
+anonymous SSE; `internal` carries everything and backs the war room. Until M7 the
+single channel meant private incidents and internal notes were replayed to anyone
+who opened the public stream — no test caught it, because every test asserted that
+public things appear and none asserted that private things do not. The decision is
+made once, at write time, and defaults to internal. See
+[ADR 0013](docs/adr/0013-public-and-internal-stream-channels.md).
+
 ---
 
 ## Frontend
@@ -426,6 +440,53 @@ from "no outage"; the page does not claim uptime it cannot evidence.
 security boundary — any script on the origin can read it — and the honest fix is a
 short-lived ticket, recorded as the weakest point in
 [ADR 0009](docs/adr/0009-sse-websocket-and-backplane.md).
+
+---
+
+## Deploy correlation
+
+Most outages are caused by a change, so the deploy timeline is part of the incident.
+
+```bash
+# what a CI workflow posts (signed; see examples/github-actions/deploy-notify.yml)
+curl -sX POST "$BASE/api/v1/deploys" \
+  -H 'Content-Type: application/json' \
+  -H "X-Incident-Timestamp: $TS" \
+  -H "X-Incident-Signature: sha256=$SIG" \
+  -d '{"repo":"acme/web","service":"web","environment":"production",
+       "sha":"abc1234def","status":"failed","run_id":"42",
+       "run_url":"https://github.com/acme/web/actions/runs/42"}'
+```
+
+```json
+{"deploy": { "...": "..." }, "created": true, "incident_id": "…", "incident_opened": true}
+```
+
+**A deploy is one record, not two.** Identity is
+`(repo, sha, environment, run_id)` and ingest is an upsert, so a workflow can post
+"started" and then "succeeded" for the same run. Status only moves forward: a
+retried `started` step cannot overwrite a failure.
+
+**A failed deploy opens an incident and pages on-call** — at most one per
+`(service, environment)`. Deploy-opened incidents have no monitor, so the
+database's partial unique index does not apply; a transaction-scoped advisory lock
+serialises them instead. CI gets retried constantly, and a duplicate incident per
+retry would be worse than no correlation at all.
+
+**Auto-opened incidents start internal.** `DEPLOY_INCIDENT_IS_PUBLIC=false` by
+default: telling customers your deploy broke production is a human decision, not
+one a CI pipeline should make at 2am.
+
+**Signed, with a replay window.** Two formats are accepted: this project's
+`X-Incident-Timestamp` + `X-Incident-Signature` over `<timestamp>.<body>`, and
+GitHub's `X-Hub-Signature-256` over the body — so a workflow can pass a GitHub
+webhook secret straight through. Requests older than five minutes are refused;
+without that, a captured request is valid forever. See
+[ADR 0012](docs/adr/0012-deploy-correlation.md).
+
+**Ready-to-use workflow.** [examples/github-actions/deploy-notify.yml](examples/github-actions/deploy-notify.yml)
+is a complete workflow: notify start, deploy, notify outcome (with `if: always()`,
+so failures are recorded).
 
 ---
 
@@ -531,10 +592,10 @@ src/incident_engine/
   deps.py          Auth dependency + scope enforcement
   cli.py           create-key, ensure-partitions, probe-once, relay-once,
                    dispatch-once, dead-letters, whoami
-  api/v1/          checks, monitors, incidents, alerts, public, stream routers
-  services/        ingest, evaluation, outbox, alerting (all DB-facing logic)
+  api/v1/          checks, monitors, incidents, deploys, alerts, public, stream
+  services/        ingest, evaluation, outbox, alerting, deploys (DB-facing logic)
   worker/          prober, scheduling, runner
-  realtime/        backplane abstraction (in-process and Redis)
+  realtime/        backplane abstraction (in-process and Redis), stream channels
   alerts/          per-provider adapters (Slack, Discord, webhook, email)
 web/
   src/pages/       PublicStatusPage, WarRoomPage, AdminPage
@@ -543,6 +604,7 @@ web/
   src/components/  Design-system primitives, incl. the uptime bar chart
   src/lib/         Router, formatters, useAsync, status vocabulary
 migrations/        Alembic (async)
+examples/          drop-in CI integration (GitHub Actions deploy notify)
 tests/             unit + integration tiers
 docs/adr/          architecture decision records
 ```
@@ -560,8 +622,8 @@ docs/adr/          architecture decision records
 | M4 | Real-time: SSE with `Last-Event-ID` replay, WebSocket war room | ✅ |
 | M5 | Alerting + escalation (Slack/Discord/webhook/email, dedup, retries) | ✅ |
 | M6 | Frontend: status page + war room | ✅ |
-| M7 | GitHub Actions deploy correlation | next |
-| M8 | Zero-cost public deployment + hardening | planned |
+| M7 | GitHub Actions deploy correlation | ✅ |
+| M8 | Zero-cost public deployment + hardening | next |
 | M9 | AWS deployment with Terraform, LocalStack, cost guardrails | planned |
 | M10 | Portfolio packaging | planned |
 

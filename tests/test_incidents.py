@@ -334,8 +334,10 @@ async def test_relay_publishes_to_the_stream_log_exactly_once(client, api_key: s
         outcome = await relay_once(session, limit=100)
         await session.commit()
     assert outcome.published == 1
-    assert len(outcome.payloads) == 1
-    assert await count("stream_events") == 1
+    # One outbox event, two stream rows: `internal` always, `status` because this
+    # incident is public. See the channel split in tests/test_stream_visibility.py.
+    assert len(outcome.payloads) == 2
+    assert await count("stream_events") == 2
     assert await count("processed_events") == 1
 
     # A second pass publishes nothing and duplicates nothing: at-least-once
@@ -345,7 +347,7 @@ async def test_relay_publishes_to_the_stream_log_exactly_once(client, api_key: s
         await session.commit()
         assert await pending_count(session) == 0
     assert again.published == 0
-    assert await count("stream_events") == 1
+    assert await count("stream_events") == 2
 
 
 @pytest.mark.integration
@@ -363,7 +365,9 @@ async def test_consumer_is_idempotent_when_an_event_is_replayed(client, api_key:
     async with get_session_factory()() as session:
         await relay_once(session, limit=100)
         await session.commit()
-    assert await count("stream_events") == 1
+    # Two rows for one public event: `internal` for the war room, `status` for
+    # anonymous subscribers.
+    assert await count("stream_events") == 2
 
     # Simulate a relay crash after dispatch but before the publish mark.
     async with get_session_factory()() as session:
@@ -374,7 +378,7 @@ async def test_consumer_is_idempotent_when_an_event_is_replayed(client, api_key:
         await relay_once(session, limit=100)
         await session.commit()
 
-    assert await count("stream_events") == 1, "the consumer must dedupe the replay"
+    assert await count("stream_events") == 2, "the consumer must dedupe the replay"
     assert await count("processed_events") == 1
 
 

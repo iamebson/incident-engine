@@ -6,6 +6,7 @@ import type {
   AlertChannelCreateInput,
   AlertDelivery,
   Bucket,
+  Deploy,
   EscalationPolicy,
   EscalationPolicyCreateInput,
   Incident,
@@ -135,6 +136,21 @@ export const alertsApi = {
   deliveries: (params: { incidentId?: string; limit?: number } = {}) =>
     request<AlertDelivery[]>(
       `/api/v1/alert-deliveries${query({
+        incident_id: params.incidentId,
+        limit: params.limit ?? 50,
+      })}`,
+      { auth: true },
+    ),
+};
+
+// ── deploys ────────────────────────────────────────────────────────────────
+
+export const deploysApi = {
+  list: (params: { service?: string; environment?: string; incidentId?: string; limit?: number } = {}) =>
+    request<Deploy[]>(
+      `/api/v1/deploys${query({
+        service: params.service,
+        environment: params.environment,
         incident_id: params.incidentId,
         limit: params.limit ?? 50,
       })}`,

@@ -1,0 +1,127 @@
+# Deploy correlation for Incident Engine.
+#
+# Copy this file into `.github/workflows/` and set two repository secrets:
+#
+#   INCIDENT_ENGINE_URL            e.g. https://status.example.com
+#   INCIDENT_ENGINE_DEPLOY_SECRET  the same value as DEPLOY_WEBHOOK_SECRET
+#
+# Then replace the "Deploy" step with your own deploy command. Nothing else needs
+# to change: the two notify steps work for any deploy, because they only read
+# what GitHub already knows about the run.
+#
+# Why a signature instead of an API key: a workflow that holds a read/admin key
+# can read every monitor and mint incidents. The deploy secret can only record a
+# deploy. If you would rather use a key, drop the signature headers and send
+# `X-API-Key` with the `ingest` scope instead.
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  INCIDENT_ENGINE_URL: ${{ secrets.INCIDENT_ENGINE_URL }}
+  INCIDENT_ENGINE_DEPLOY_SECRET: ${{ secrets.INCIDENT_ENGINE_DEPLOY_SECRET }}
+  # What this deploy ships. Defaults to the repository name on the server side if
+  # you leave it out; a monorepo should set it per service.
+  SERVICE: ${{ github.event.repository.name }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # ── 1. Tell Incident Engine the deploy started ────────────────────────
+      - name: Notify deploy started
+        shell: bash
+        run: |
+          set -euo pipefail
+          body=$(jq -nc \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg service "$SERVICE" \
+            --arg env "production" \
+            --arg sha "$GITHUB_SHA" \
+            --arg ref "$GITHUB_REF_NAME" \
+            --arg actor "$GITHUB_ACTOR" \
+            --arg workflow "$GITHUB_WORKFLOW" \
+            --arg run_id "$GITHUB_RUN_ID" \
+            --arg run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --arg started_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{
+               repo: $repo, service: $service, environment: $env,
+               sha: $sha, ref: $ref, actor: $actor, workflow: $workflow,
+               run_id: $run_id, run_url: $run_url,
+               status: "started", started_at: $started_at
+             }')
+
+          # The signature covers "<timestamp>.<body>" exactly as sent, which is
+          # what makes a captured request useless a few minutes later.
+          ts=$(date +%s)
+          sig=$(printf '%s.%s' "$ts" "$body" \
+                 | openssl dgst -sha256 -hmac "$INCIDENT_ENGINE_DEPLOY_SECRET" -r \
+                 | cut -d' ' -f1)
+
+          curl -fsS -X POST "$INCIDENT_ENGINE_URL/api/v1/deploys" \
+            -H 'Content-Type: application/json' \
+            -H "X-Incident-Timestamp: $ts" \
+            -H "X-Incident-Signature: sha256=$sig" \
+            --data "$body"
+
+      # ── 2. Your deploy ────────────────────────────────────────────────────
+      - name: Deploy
+        run: |
+          echo "Replace this step with your real deploy command."
+          echo "Anything that exits non-zero marks the deploy failed."
+
+      # ── 3. Report the outcome, succeed or fail ────────────────────────────
+      # `always()` matters: a failed deploy is the case you most need recorded,
+      # and a step that only runs on success would never report it.
+      - name: Notify deploy outcome
+        if: always()
+        shell: bash
+        env:
+          DEPLOY_STATUS: ${{ job.status == 'success' && 'succeeded' || 'failed' }}
+        run: |
+          set -euo pipefail
+          body=$(jq -nc \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg service "$SERVICE" \
+            --arg env "production" \
+            --arg sha "$GITHUB_SHA" \
+            --arg ref "$GITHUB_REF_NAME" \
+            --arg actor "$GITHUB_ACTOR" \
+            --arg workflow "$GITHUB_WORKFLOW" \
+            --arg run_id "$GITHUB_RUN_ID" \
+            --arg run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --arg status "$DEPLOY_STATUS" \
+            --arg finished_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{
+               repo: $repo, service: $service, environment: $env,
+               sha: $sha, ref: $ref, actor: $actor, workflow: $workflow,
+               run_id: $run_id, run_url: $run_url,
+               status: $status, finished_at: $finished_at
+             }')
+
+          ts=$(date +%s)
+          sig=$(printf '%s.%s' "$ts" "$body" \
+                 | openssl dgst -sha256 -hmac "$INCIDENT_ENGINE_DEPLOY_SECRET" -r \
+                 | cut -d' ' -f1)
+
+          # A failed deploy opens an incident and pages the on-call; the call
+          # itself must still succeed, or the workflow would report a second,
+          # misleading failure.
+          curl -fsS -X POST "$INCIDENT_ENGINE_URL/api/v1/deploys" \
+            -H 'Content-Type: application/json' \
+            -H "X-Incident-Timestamp: $ts" \
+            -H "X-Incident-Signature: sha256=$sig" \
+            --data "$body" || echo "warning: could not record the deploy"

@@ -22,6 +22,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from incident_engine.models import Outbox, ProcessedEvent, StreamEvent
+from incident_engine.realtime import INTERNAL_CHANNEL, PUBLIC_CHANNEL
 
 CONSUMER_EVENT_LOG = "event_log"
 
@@ -45,13 +46,18 @@ def emit(
     return event
 
 
-async def _consume_event_log(session: AsyncSession, event: Outbox) -> dict[str, Any] | None:
+async def _consume_event_log(session: AsyncSession, event: Outbox) -> list[dict[str, Any]]:
     """Append the event to the durable stream log.
 
-    Returns the payload to publish live, or None if this event was already
-    handled. Idempotent: the `processed_events` insert is the dedup claim. If
-    another pass already handled this event, the insert returns nothing and we
-    skip the write.
+    Returns the payloads to publish live (one per channel), or an empty list if
+    this event was already handled. Idempotent: the `processed_events` insert is
+    the dedup claim.
+
+    **Visibility is decided here, once.** Every event goes to the internal
+    channel; only events whose payload says `is_public` also go to the public
+    channel. An event with no `is_public` key is treated as internal — the failure
+    mode of forgetting the flag must be a missing public update, never a leaked
+    private one.
     """
     claimed = await session.scalar(
         pg_insert(ProcessedEvent)
@@ -60,17 +66,33 @@ async def _consume_event_log(session: AsyncSession, event: Outbox) -> dict[str, 
         .returning(ProcessedEvent.event_id)
     )
     if claimed is None:
-        return None
+        return []
 
-    stream_event = StreamEvent(
-        channel="status",
-        type=event.event_type,
-        data={**event.payload, "aggregate_id": str(event.aggregate_id)},
-    )
-    session.add(stream_event)
-    # Flush to populate `seq`; that value is the SSE event id subscribers resume from.
-    await session.flush()
-    return {"seq": stream_event.seq, "type": stream_event.type, "data": stream_event.data}
+    is_public = bool(event.payload.get("is_public", False))
+    channels = [INTERNAL_CHANNEL]
+    if is_public:
+        channels.append(PUBLIC_CHANNEL)
+
+    payloads: list[dict[str, Any]] = []
+    for channel in channels:
+        stream_event = StreamEvent(
+            channel=channel,
+            type=event.event_type,
+            data={**event.payload, "aggregate_id": str(event.aggregate_id)},
+        )
+        session.add(stream_event)
+        # Flush to populate `seq`; that value is the SSE event id subscribers
+        # resume from, and it is per-channel.
+        await session.flush()
+        payloads.append(
+            {
+                "seq": stream_event.seq,
+                "type": stream_event.type,
+                "data": stream_event.data,
+                "channel": channel,
+            }
+        )
+    return payloads
 
 
 _CONSUMERS = {CONSUMER_EVENT_LOG: _consume_event_log}
@@ -121,9 +143,7 @@ async def relay_once(session: AsyncSession, *, limit: int = 100) -> RelayOutcome
             continue
 
         for consume in _CONSUMERS.values():
-            payload = await consume(session, event)
-            if payload is not None:
-                payloads.append(payload)
+            payloads.extend(await consume(session, event))
 
         await session.execute(
             update(Outbox)

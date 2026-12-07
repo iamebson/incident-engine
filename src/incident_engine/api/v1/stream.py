@@ -33,12 +33,25 @@ from sqlalchemy import select, text
 from incident_engine.config import get_settings
 from incident_engine.db import get_session_factory
 from incident_engine.models import ApiKey
-from incident_engine.realtime import RESYNC, get_backplane
+from incident_engine.realtime import (
+    INTERNAL_CHANNEL,
+    PUBLIC_CHANNEL,
+    RESYNC,
+    get_backplane,
+)
 from incident_engine.security import hash_api_key
 
 router = APIRouter(tags=["realtime"])
 
-CHANNEL = "status"
+# Re-exported for the tests that assert the public reader is bounded to it.
+__all__ = [
+    "INTERNAL_CHANNEL",
+    "PUBLIC_CHANNEL",
+    "load_events_after",
+    "parse_last_event_id",
+    "router",
+    "sse_frame",
+]
 
 
 def parse_last_event_id(raw: str | None) -> int | None:
@@ -64,23 +77,28 @@ def sse_frame(payload: dict[str, Any]) -> str:
 
 
 async def load_events_after(after: int, limit: int) -> list[dict[str, Any]]:
-    """Read the durable log. Uses its own short session — never the request's."""
+    """Read the durable log — public channel only.
+
+    Uses its own short session, never the request's.
+    """
     async with get_session_factory()() as session:
         rows = (
             await session.execute(
                 text(
                     """
-                    SELECT seq, type, data
+                    SELECT seq, channel, type, data
                     FROM stream_events
                     WHERE channel = :channel AND seq > :after
                     ORDER BY seq
                     LIMIT :limit
                     """
                 ),
-                {"channel": CHANNEL, "after": after, "limit": limit},
+                {"channel": PUBLIC_CHANNEL, "after": after, "limit": limit},
             )
         ).all()
-    return [{"seq": row.seq, "type": row.type, "data": row.data} for row in rows]
+    return [
+        {"seq": row.seq, "channel": row.channel, "type": row.type, "data": row.data} for row in rows
+    ]
 
 
 async def _event_source(last_event_id: str | None) -> AsyncIterator[str]:
@@ -91,7 +109,7 @@ async def _event_source(last_event_id: str | None) -> AsyncIterator[str]:
     highest = last or 0
 
     # Subscribe FIRST, replay SECOND. See the module docstring.
-    subscription = await backplane.subscribe(CHANNEL)
+    subscription = await backplane.subscribe(PUBLIC_CHANNEL)
     try:
         if last is not None:
             for event in await load_events_after(last, settings.sse_replay_limit):
@@ -176,10 +194,12 @@ async def war_room(
 
     await websocket.accept()
     backplane = get_backplane()
-    subscription = await backplane.subscribe(CHANNEL)
+    # The war room is authenticated and needs internal notes, so it subscribes to
+    # the internal channel — which also carries every public event.
+    subscription = await backplane.subscribe(INTERNAL_CHANNEL)
 
     await websocket.send_json(
-        {"type": "hello", "at": datetime.now(UTC).isoformat(), "channel": CHANNEL}
+        {"type": "hello", "at": datetime.now(UTC).isoformat(), "channel": INTERNAL_CHANNEL}
     )
 
     async def pump() -> None:

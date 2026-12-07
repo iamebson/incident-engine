@@ -110,6 +110,23 @@ class Settings(BaseSettings):
     alert_backoff_seconds: float = 5.0
     alert_backoff_cap_seconds: float = 300.0
 
+    # ── Deploy correlation (M7) ──────────────────────────────────────────────
+    # Shared secret for deploy webhooks. Set it and a deploy POST must be signed —
+    # either the timestamped form this project documents, or GitHub's
+    # `X-Hub-Signature-256`. Left unset, an `ingest`-scoped API key is the only way
+    # in, which is fine for a workflow that already has the key.
+    deploy_webhook_secret: str | None = None
+    # How much clock skew a signed request may have before it is refused. This is
+    # replay protection: without it, a captured request is valid forever.
+    deploy_signature_tolerance_seconds: int = 300
+    # A failed deploy opens an incident. On by default — correlation that does not
+    # page anyone is a dashboard, not an incident tool.
+    deploy_failure_opens_incident: bool = True
+    # Auto-opened incidents start internal. Publishing an outage to customers is a
+    # decision for a human, not for a CI pipeline.
+    deploy_incident_is_public: bool = False
+    deploy_failure_severity: Literal["minor", "major", "critical"] = "major"
+
     # CORS: only needed when the frontend is developed on its own origin
     # (`npm run dev`, port 5173). In production FastAPI serves the built bundle
     # itself, so the browser sees one origin and no preflight is involved.

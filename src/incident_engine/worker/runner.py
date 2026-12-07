@@ -28,7 +28,7 @@ import structlog
 from incident_engine.config import Settings, get_settings
 from incident_engine.db import get_session_factory
 from incident_engine.logging_setup import configure_logging
-from incident_engine.realtime import get_backplane
+from incident_engine.realtime import PUBLIC_CHANNEL, get_backplane
 from incident_engine.services.alerting import dispatch_once
 from incident_engine.services.outbox import relay_once
 from incident_engine.worker.prober import probe_monitor
@@ -197,7 +197,9 @@ class Worker:
         # stream_events for replay to be able to resume from it.
         backplane = get_backplane()
         for payload in outcome.payloads:
-            await backplane.publish("status", payload)
+            # Each payload carries the channel it belongs to: public-safe events
+            # are published to `status`, everything to `internal`.
+            await backplane.publish(str(payload.get("channel", PUBLIC_CHANNEL)), payload)
 
         self.stats["published"] += outcome.published
         return outcome.published

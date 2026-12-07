@@ -174,6 +174,30 @@ export interface IncidentUpdate {
 
 export interface IncidentWithUpdates extends Incident {
   updates: IncidentUpdate[];
+  /** Deploys that caused this incident, or landed while it was open. */
+  deploys: Deploy[];
+}
+
+export type DeployStatus = "started" | "succeeded" | "failed" | "cancelled";
+
+export interface Deploy {
+  id: string;
+  repo: string;
+  service: string;
+  environment: string;
+  sha: string;
+  ref: string | null;
+  status: DeployStatus;
+  actor: string | null;
+  workflow: string | null;
+  run_id: string;
+  run_url: string | null;
+  monitor_id: string | null;
+  incident_id: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_seconds: number | null;
+  created_at: string;
 }
 
 export interface IncidentCreateInput {
