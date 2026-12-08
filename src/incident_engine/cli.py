@@ -73,6 +73,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("whoami", help="Print the resolved configuration")
+
+    health = sub.add_parser(
+        "health",
+        help="Exit non-zero unless a worker has heartbeated recently (container healthcheck)",
+    )
+    health.add_argument(
+        "--max-age",
+        type=int,
+        default=None,
+        help="Seconds before a heartbeat counts as stale (default: WORKER_STALE_AFTER_SECONDS)",
+    )
     return parser
 
 
@@ -243,6 +254,46 @@ async def _whoami() -> int:
     return 0
 
 
+async def _health(max_age: int | None) -> int:
+    """Report worker liveness, and exit non-zero when the pool looks dead.
+
+    This exists so a container healthcheck can ask the question that actually
+    matters. The worker image's built-in HEALTHCHECK curls :8000/healthz, which a
+    worker does not serve — it reported unhealthy forever, and an orchestrator
+    that acts on health would restart it in a loop. "Has the loop completed an
+    iteration recently" is the honest signal, and it is a database row.
+    """
+    from incident_engine.services.heartbeat import worker_health
+
+    settings = get_settings()
+    threshold = max_age if max_age is not None else settings.worker_stale_after_seconds
+
+    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            health = await worker_health(session, stale_after_seconds=threshold)
+    finally:
+        await engine.dispose()
+
+    if health.newest_age_seconds is None:
+        print(
+            f"unhealthy: no worker has ever heartbeated (threshold {threshold}s)", file=sys.stderr
+        )
+        return 1
+
+    age = health.newest_age_seconds
+    if not health.healthy:
+        print(
+            f"unhealthy: newest heartbeat {age:.0f}s old (threshold {threshold}s, "
+            f"{health.workers} worker(s))",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"healthy: newest heartbeat {age:.0f}s old ({health.workers} worker(s))")
+    return 0
+
+
 async def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "create-key":
         return await _create_key(args.name, args.scopes)
@@ -258,6 +309,8 @@ async def _dispatch(args: argparse.Namespace) -> int:
         return await _dispatch_once(args.limit)
     if args.command == "whoami":
         return await _whoami()
+    if args.command == "health":
+        return await _health(args.max_age)
     raise AssertionError(f"unhandled command: {args.command}")
 
 

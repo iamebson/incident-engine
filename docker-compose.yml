@@ -95,19 +95,15 @@ services:
     # forever (confirmed: failing streak 3, urllib traceback) — and any
     # orchestrator that acts on health would kill and restart it in a loop.
     #
-    # This checks the worker's real external dependency instead: can it reach the
-    # database and read its configuration? That catches the common failures (DB
-    # down, bad credentials, wrong URL).
-    #
-    # A better liveness signal is "has the loop completed an iteration recently",
-    # which needs a heartbeat. That belongs with the observability work in M8;
-    # this is the honest interim check.
+    # Now it checks the signal M8 added: has the loop completed an iteration
+    # recently? Every iteration upserts a heartbeat row, so this asks the only
+    # question that distinguishes "working" from "alive but wedged".
     healthcheck:
-      test: ["CMD", "python", "-m", "incident_engine.cli", "whoami"]
+      test: ["CMD", "python", "-m", "incident_engine.cli", "health"]
       interval: 60s
       timeout: 15s
       retries: 3
-      start_period: 20s
+      start_period: 30s
     depends_on:
       postgres:
         condition: service_healthy

@@ -152,3 +152,25 @@ async def test_the_cheap_probe_stays_cheap(client) -> None:
     response = await client.get("/healthz")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+
+
+# ── the container healthcheck ───────────────────────────────────────────────
+
+
+@pytest.mark.integration
+async def test_cli_health_exit_codes(db_engine: None) -> None:
+    """`python -m incident_engine.cli health` is the worker container's healthcheck.
+
+    Exit 1 when nothing has heartbeated, exit 0 when something has. A healthcheck
+    that always succeeds is decoration; one that always fails gets the container
+    killed on a loop.
+    """
+    from incident_engine.cli import _health
+
+    assert await _health(None) == 1, "no heartbeat yet"
+
+    await write_heartbeat("worker-a")
+    assert await _health(None) == 0, "a fresh heartbeat"
+
+    # A zero-second threshold makes any real age stale, without sleeping.
+    assert await _health(0) == 1

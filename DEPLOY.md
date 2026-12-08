@@ -283,18 +283,37 @@ Cost traps to avoid, in order of how easily they are tripped:
 
 **Verified locally (and by the test suite):**
 
-- The image builds the frontend and serves it from the API at `/`.
-- Rate limiting: 429 with `Retry-After` and `X-RateLimit-*`, independent buckets
-  per key, per-address bucketing for anonymous callers, exempt health/stream
-  paths, and fail-open when Redis is unreachable.
-- Request size cap: 413 before parsing.
-- Worker heartbeat, `/api/v1/ops/health` returning 503 when no worker is alive,
-  and no worker identity leaking through the public endpoint.
-- The dead-man's switch: throttled, never raises, no retry storm when upstream
+- **The image builds and runs.** `docker build` produces a 300 MB image that runs
+  as uid 1001 and contains `/app/web/dist` — the exact assertion CI runs in the
+  `image` job. Confirmed in a container: `/` serves the SPA (`text/html`,
+  `Cache-Control: no-cache`), `/assets/index-*.js` serves with
+  `public, max-age=31536000, immutable`, and an unknown `/api/...` path is a JSON
+  404 rather than the app.
+- **Migrations run at boot** through the entrypoint with `RUN_MIGRATIONS=1`:
+  0003 → 0004 → 0005 → 0006, partitions created, then uvicorn starts.
+- **The SSE stream is not compressed** even when the client asks for gzip
+  (`text/event-stream`, chunked, no `content-encoding`) — the bug that would break
+  replay silently.
+- **Rate limiting** in a container with a tight limit: `200 200 200 200 429 429`,
+  then `retry-after` and `x-ratelimit-limit/remaining/reset` headers with the JSON
+  detail body. Exempt health/stream paths are not counted, and the limiter fails
+  open when Redis is unreachable.
+- **The request size cap**: 413 before parsing.
+- **Worker liveness**: `/api/v1/ops/health` returned **503** with a fresh database
+  and no worker (`"worker":{"healthy":false,"count":0}`), then **200** with
+  `"count":1` once the worker loop ran. `python -m incident_engine.cli health`
+  exited 1 with no heartbeat and 0 with one — which is what the worker container's
+  healthcheck now runs.
+- **The embedded free-tier topology**, end to end in one container with
+  `EMBEDDED_WORKER=true`: the worker started inside the API process, a monitor
+  created through the API was probed and showed **up**, a failing monitor opened a
+  real incident, and the liveness endpoint stayed 200.
+- **The four-service compose stack** (`postgres`, `redis`, `api`, `worker`) comes up
+  with all four healthy, including the worker on its new heartbeat-based
+  healthcheck.
+- **The dead-man's switch**: throttled, never raises, no retry storm when upstream
   hangs.
-- The backup/restore drill, end to end, with content checksums.
-- The embedded worker starts, stops gracefully (asking the loop, not cancelling
-  it), is bounded on shutdown, and cannot take the API down.
+- **The backup/restore drill**, end to end, with content checksums.
 
 **Not verified, because it needs your accounts:**
 
@@ -303,3 +322,18 @@ Cost traps to avoid, in order of how easily they are tripped:
 - That Render's blueprint parses and the free instance builds in its time limit.
 - That the keep-alive actually prevents spin-down on the free plan.
 - Anything about a seven-day unattended run: that is measured, not asserted.
+
+## Two things that bit me, so they can bite you too
+
+**A stale image looks exactly like a broken migration.** `docker compose up -d`
+reuses the image it built last time; after pulling a change that adds a migration,
+the container fails with `Can't locate revision identified by '0006'` while the
+database is *ahead* of the code. Always `docker compose up -d --build` after
+pulling.
+
+**A monitor URL is resolved from wherever the probe runs.** A monitor pointing at
+`http://127.0.0.1:8000/healthz` is perfect for the API process probing itself and
+meaningless from a separate worker container, where `127.0.0.1` is the worker. The
+probe correctly recorded a connection failure rather than a false success — but the
+fix is the monitor's URL (use the service name inside a compose network, the public
+hostname in production), not the probe.
