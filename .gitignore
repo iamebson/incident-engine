@@ -17,6 +17,7 @@ htmlcov/
 .env
 .env.*
 !.env.example
+!.env.production.example
 
 # ---- Local Postgres data (pgserver fallback) ----
 .pgdata/

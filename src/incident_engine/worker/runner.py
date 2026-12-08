@@ -21,15 +21,20 @@ import contextlib
 import os
 import signal
 import socket
+import time
+from datetime import UTC, datetime
 
 import httpx
 import structlog
 
+from incident_engine import __version__
 from incident_engine.config import Settings, get_settings
 from incident_engine.db import get_session_factory
 from incident_engine.logging_setup import configure_logging
 from incident_engine.realtime import PUBLIC_CHANNEL, get_backplane
 from incident_engine.services.alerting import dispatch_once
+from incident_engine.services.deadman import DeadmanSwitch
+from incident_engine.services.heartbeat import beat
 from incident_engine.services.outbox import relay_once
 from incident_engine.worker.prober import probe_monitor
 from incident_engine.worker.scheduling import (
@@ -62,6 +67,9 @@ class Worker:
         self._client = client
         self._owns_client = client is None
         self._stop = asyncio.Event()
+        self._deadman: DeadmanSwitch | None = None
+        self._started_at = datetime.now(UTC)
+        self._last_beat: float | None = None
         self.stats: dict[str, int] = {
             "claimed": 0,
             "completed": 0,
@@ -204,6 +212,48 @@ class Worker:
         self.stats["published"] += outcome.published
         return outcome.published
 
+    async def send_heartbeat(self) -> None:
+        """Record liveness, throttled to one write per `worker_heartbeat_seconds`.
+
+        Throttled because the loop can spin quickly when there is work, and an
+        upsert per iteration would be a database write per probe. A failure here is
+        logged and swallowed: not being able to *report* liveness must not stop the
+        worker from doing the work it is alive for.
+        """
+        now = time.monotonic()
+        if (
+            self._last_beat is not None
+            and now - self._last_beat < self.settings.worker_heartbeat_seconds
+        ):
+            return
+        self._last_beat = now
+
+        try:
+            async with get_session_factory()() as session:
+                await beat(
+                    session,
+                    worker_id=self.owner,
+                    hostname=socket.gethostname(),
+                    version=__version__,
+                    started_at=self._started_at,
+                    stats=dict(self.stats),
+                )
+                await session.commit()
+        except Exception as exc:
+            log.warning("worker.heartbeat_failed", error=str(exc))
+
+    async def ping_deadman(self) -> None:
+        """Tell the external watcher this process is alive. Never raises."""
+        if not self.settings.deadman_ping_url:
+            return
+        if self._deadman is None:
+            self._deadman = DeadmanSwitch(
+                self.settings.deadman_ping_url,
+                client=await self._http(),
+                interval_seconds=self.settings.deadman_ping_seconds,
+            )
+        await self._deadman.maybe_ping()
+
     async def dispatch_alerts(self) -> int:
         """Send any alert deliveries that have come due."""
         client = await self._http()
@@ -224,8 +274,13 @@ class Worker:
         """Claim and process one batch, then publish events and send alerts."""
         claims = await self.claim()
         if not claims:
+            # The idle path is the common one — a worker with nothing due spends
+            # nearly all of its life here — so liveness must be reported here too,
+            # or a perfectly healthy idle worker would look dead.
             await self.relay()
             await self.dispatch_alerts()
+            await self.send_heartbeat()
+            await self.ping_deadman()
             return 0
 
         self.stats["claimed"] += len(claims)
@@ -244,6 +299,11 @@ class Worker:
         # reference an incident a subscriber has not yet been told about.
         await self.relay()
         await self.dispatch_alerts()
+
+        # Liveness last: the worker has finished a full iteration, which is the
+        # most honest definition of "alive" available.
+        await self.send_heartbeat()
+        await self.ping_deadman()
         return len(claims)
 
     async def _sleep_until_idle(self) -> None:

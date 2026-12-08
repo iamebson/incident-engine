@@ -48,8 +48,25 @@ class Settings(BaseSettings):
 
     # Ingest guardrails.
     max_checks_per_batch: int = 500
+    # Rejected with 413 before the body is parsed, so an oversized upload costs
+    # one read rather than a Pydantic pass over it.
     max_request_bytes: int = 1_000_000
     idempotency_ttl_hours: int = 24
+
+    # ── Rate limiting (M8) ───────────────────────────────────────────────────
+    rate_limit_enabled: bool = True
+    # "memory" is correct for one replica; "redis" shares the window across them.
+    # The free-tier deployment sets this to redis alongside the backplane.
+    rate_limit_backend: Literal["memory", "redis"] = "memory"
+    rate_limit_requests: int = 600
+    # Anonymous callers are bucketed by address and allowed less, because a
+    # single address can be a whole NAT.
+    rate_limit_public_requests: int = 300
+    rate_limit_window_seconds: int = 60
+    # Off by default: X-Forwarded-For is client-supplied unless a proxy overwrites
+    # it, so trusting it lets anyone choose their own bucket. Turn on only behind
+    # a proxy that sets it (Render, Cloudflare).
+    trust_proxy_headers: bool = False
 
     # ── Worker / scheduler (M2) ──────────────────────────────────────────────
     # Identity used to hold leases. Defaults to host:pid at runtime so two
@@ -76,6 +93,27 @@ class Settings(BaseSettings):
     dead_letter_park_seconds: int = 3600
     # Idle sleep when nothing is due.
     worker_idle_sleep_seconds: float = 2.0
+    # How often a worker records that it is alive. Cheap: one upsert per interval.
+    worker_heartbeat_seconds: float = 30.0
+    # How old the newest heartbeat may be before `/api/v1/ops/health` reports the
+    # service degraded. Generous by default: a worker restarting after a deploy
+    # must not page anyone.
+    worker_stale_after_seconds: int = 120
+
+    # ── Dead-man's switch (M8) ───────────────────────────────────────────────
+    # An external endpoint (healthchecks.io or similar) that expects a ping. If
+    # this service dies, the pings stop and *that* service alerts — which is the
+    # only way a monitor inside the monitored thing can ever be trusted.
+    deadman_ping_url: str | None = None
+    deadman_ping_seconds: float = 60.0
+
+    # ── Deployment topology (M8) ─────────────────────────────────────────────
+    # Run the worker loop inside the API process. Needed because the free tier has
+    # no background workers: one always-on web service must do both jobs, or
+    # nothing is ever probed. On any paid plan, run them as separate services and
+    # leave this off — a probe that blocks the API's event loop is a bad trade
+    # when you can afford not to make it.
+    embedded_worker: bool = False
 
     # ── Incidents (M3) ───────────────────────────────────────────────────────
     # A monitor opening this many incidents within the window is marked flapping

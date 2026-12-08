@@ -10,13 +10,14 @@ engineering that CRUD apps never touch: event-driven ingestion, idempotency,
 concurrency control, background workers, real-time fan-out, and cloud deployment
 with infrastructure as code.
 
-> **Status: Milestones 0–7 of 11 complete.** Ingestion, storage, monitor CRUD, the
+> **Status: Milestones 0–8 of 11 complete.** Ingestion, storage, monitor CRUD, the
 > public status endpoint, the scheduler/prober pool, incidents with a timeline,
 > multi-vantage quorum, the transactional outbox, real-time streaming (SSE with
-> resume, WebSocket), alerting with multi-step escalation, the frontend — a live
-> public status page, a war room, and an admin console — and deploy correlation
-> are built and tested. The AWS/Terraform deployment is planned — see
-> [PLAN.md](PLAN.md) for the full architecture and milestone breakdown.
+> resume, WebSocket), alerting with multi-step escalation, the frontend, deploy
+> correlation, and the zero-cost deployment hardening (rate limiting, worker
+> liveness, dead-man's switch, restore drill) are built and tested. The AWS/Terraform
+> deployment is planned — see [PLAN.md](PLAN.md) for the full architecture and
+> milestone breakdown, and [DEPLOY.md](DEPLOY.md) for the free-tier runbook.
 
 ---
 
@@ -99,6 +100,7 @@ Arguments for and against the choices that matter are recorded as ADRs in
 - [ADR 0011](docs/adr/0011-frontend-vite-and-serving.md) — Vite + React, hash routing, and serving the bundle from FastAPI
 - [ADR 0012](docs/adr/0012-deploy-correlation.md) — deploy correlation: deploys are records, failures are incidents
 - [ADR 0013](docs/adr/0013-public-and-internal-stream-channels.md) — two stream channels, because one channel was a privacy leak
+- [ADR 0014](docs/adr/0014-free-tier-hardening.md) — fail-open rate limits, honest liveness, and one process doing two jobs
 
 ---
 
@@ -238,6 +240,7 @@ Every submitted check is accounted for exactly once:
 | `POST` | `/api/v1/escalation-policies` | `admin` | Policy with ordered steps |
 | `GET` | `/api/v1/escalation-policies` | `read` | List policies with their steps |
 | `GET` | `/api/v1/alert-deliveries` | `read` | Delivery ledger (`incident_id`, `limit`) |
+| `GET` | `/api/v1/ops/health` | — | Deep health: database, worker liveness, queue depth |
 | `GET` | `/healthz` | — | Liveness + database readiness |
 
 ---
@@ -490,6 +493,62 @@ so failures are recorded).
 
 ---
 
+## Deploying it for $0
+
+The full runbook is [DEPLOY.md](DEPLOY.md); the blueprint is
+[render.yaml](render.yaml). The shape:
+
+| Piece | Free tier | Why |
+| --- | --- | --- |
+| API + status page + probe loop | Render web service (Docker) | One always-on service; the free plan has no background workers, so `EMBEDDED_WORKER=true` |
+| Database | Neon PostgreSQL | Partitioned time series, 0.5 GB free |
+| Rate limiting | Upstash Redis | Shared counters, 500K commands/month free |
+| Dead-man's switch | healthchecks.io | The only alert that survives this service dying |
+| Keep-alive + uptime | any free pinger | Also the check that fails when the *worker* is dead |
+
+```bash
+make drill       # backup/restore drill: dump, restore, verify checksums
+make load-test   # the numbers below, against a seeded local instance
+```
+
+### Measured load
+
+Against the seeded demo: single-process uvicorn, embedded PostgreSQL on the same
+host, loopback HTTP, no TLS, 12 shared CPUs. Read it as a floor, not a capacity
+plan.
+
+| Scenario | Result | p50 | p95 | p99 |
+| --- | --- | --- | --- | --- |
+| `GET /public/status`, 50 concurrent | 500/500, 158 req/s | 291 ms | 612 ms | 826 ms |
+| `POST /checks` (batches of 50), 20 concurrent | 5,000 checks, 2,101 checks/s | 421 ms | 631 ms | 717 ms |
+| SSE subscribers, 100 concurrent, 20 s hold | 100/100 connected, all received data | 534 ms TTFB | 673 ms | 703 ms |
+
+Zero errors in all three, and every SSE connection received its initial frame
+(which is what makes `Last-Event-ID` resumption possible). The ingest figure is
+2,101 checks/s with zero duplicates, so the idempotency path is not being
+short-circuited to flatter the number.
+
+### Hardening
+
+**Rate limiting is per caller and fails open.** Fixed window, `INCR` + `EXPIRE`,
+600 requests/min per API key and 300/min per address for anonymous callers, with
+`Retry-After` and `X-RateLimit-*` headers. Health checks, streams, and static
+assets are exempt. If Redis is unreachable the limit is skipped and logged — taking
+the status page down because a limiter failed would be worse than the traffic it
+protects against.
+
+**Liveness is measured, not assumed.** Workers heartbeat every 30 seconds;
+`/api/v1/ops/health` returns **503 when no worker is alive**, because an API that
+says "ok" while its worker has been dead for an hour is a status page lying about
+the thing that decides the status. `/healthz` stays cheap and worker-independent,
+so a platform restart is not triggered by a worker restarting.
+
+**Silence is a signal.** The worker pings an external service every minute. If this
+process dies, the pings stop and that service alerts — the one failure mode a
+monitor inside the monitored system cannot report about itself.
+
+---
+
 ## Alerting and escalation
 
 When an incident opens, the matching escalation policy is materialised into
@@ -552,6 +611,8 @@ the deployment it targets.
 make test          # or: python -m pytest
 make check         # ruff + mypy + pytest
 make check-web     # frontend typecheck + tests + production build
+make drill         # backup/restore drill against a disposable database
+make load-test     # load numbers against a seeded instance
 ```
 
 Two tiers, by design:
@@ -623,8 +684,8 @@ docs/adr/          architecture decision records
 | M5 | Alerting + escalation (Slack/Discord/webhook/email, dedup, retries) | ✅ |
 | M6 | Frontend: status page + war room | ✅ |
 | M7 | GitHub Actions deploy correlation | ✅ |
-| M8 | Zero-cost public deployment + hardening | next |
-| M9 | AWS deployment with Terraform, LocalStack, cost guardrails | planned |
+| M8 | Zero-cost public deployment + hardening | ✅ (7-day watch pending) |
+| M9 | AWS deployment with Terraform, LocalStack, cost guardrails | next |
 | M10 | Portfolio packaging | planned |
 
 See [PLAN.md](PLAN.md) for acceptance criteria per milestone.

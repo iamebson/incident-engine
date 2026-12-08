@@ -13,7 +13,7 @@ param(
     [ValidateSet('help', 'install', 'up', 'down', 'dev', 'worker', 'probe-once',
         'dead-letters', 'migrate', 'migrate-down',
         'partitions', 'key', 'test', 'test-unit', 'test-integration', 'lint',
-        'fmt', 'typecheck', 'check', 'smoke', 'clean',
+        'fmt', 'typecheck', 'check', 'smoke', 'demo', 'drill', 'load-test', 'clean',
         'web-install', 'web-dev', 'web-test', 'web-build', 'check-web')]
     [string]$Task = 'help',
 
@@ -79,6 +79,9 @@ switch ($Task) {
             @('typecheck',          'Mypy --strict'),
             @('check',              'lint + typecheck + test'),
             @('smoke',              'End-to-end smoke test (real server + Postgres)'),
+            @('demo',               'Populated demo instance (seeded 90-day history)'),
+            @('drill',              'Backup/restore drill: dump, restore, verify'),
+            @('load-test',          'Load test (see --help for scenarios)'),
             @('clean',              'Remove caches and build artifacts'),
             @('web-install',        'Install frontend dependencies'),
             @('web-dev',            'Frontend dev server on :5173 (proxies /api)'),
@@ -120,6 +123,8 @@ switch ($Task) {
     'typecheck' { Invoke-Python -m mypy }
     'smoke'     { Invoke-Python scripts/smoke_test.py }
     'demo'      { Invoke-Python scripts/demo_server.py }
+    'drill'     { Invoke-Python scripts/backup_restore_drill.py --embedded }
+    'load-test' { Invoke-Python scripts/load_test.py --help }
 
     'check' {
         Invoke-Python -m ruff check src tests migrations scripts

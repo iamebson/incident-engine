@@ -7,9 +7,12 @@ constructible inside tests with different settings.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import structlog
 from fastapi import FastAPI, Request, status
@@ -25,6 +28,7 @@ from incident_engine.db import dispose_engine, get_session_factory
 from incident_engine.frontend import find_frontend_dir, mount_frontend
 from incident_engine.logging_setup import configure_logging
 from incident_engine.realtime import shutdown_backplane
+from incident_engine.services.rate_limit import rate_limit_middleware, shutdown_rate_limiter
 
 OPENAPI_TAGS = [
     {"name": "ingest", "description": "Probe result ingestion (vantage points post here)."},
@@ -73,12 +77,74 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         version=__version__,
         environment=settings.environment,
     )
+
+    worker = await _start_embedded_worker(settings, log)
+
     try:
         yield
     finally:
+        if worker is not None:
+            await worker.stop()
+            log.info("worker.embedded_stopped")
+        await shutdown_rate_limiter()
         await shutdown_backplane()
         await dispose_engine()
         log.info("shutdown.complete")
+
+
+class EmbeddedWorker:
+    """The worker loop running inside the API process, with a graceful stop.
+
+    Stopping asks the loop to finish rather than cancelling it outright: a probe
+    that is already in flight holds a lease, and abandoning it means waiting for
+    the lease to expire before that monitor is probed again. Cancellation is the
+    backstop, not the mechanism.
+    """
+
+    def __init__(self, worker: Any, task: asyncio.Task[None]) -> None:
+        self.worker = worker
+        self.task = task
+
+    async def stop(self, budget: float = 10.0) -> None:
+        """`budget`, not `timeout`: this method manages its own cancellation, and a
+        caller passing `timeout=` into that is a footgun (see ASYNC109)."""
+        self.worker.request_stop()
+        try:
+            async with asyncio.timeout(budget):
+                await self.task
+        except (TimeoutError, asyncio.CancelledError):
+            self.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self.task
+
+
+async def _start_embedded_worker(settings: Settings, log: Any) -> EmbeddedWorker | None:
+    """Run the probe/dispatch loop inside the API process, when asked.
+
+    The free tier offers one always-on web service and no background workers, so
+    "one process does both jobs" is the only topology that is actually free. The
+    task is supervised: if the loop dies unexpectedly it is logged rather than
+    taking the API down with it, because an API that can still serve the status
+    page is more useful than one that cannot.
+    """
+    if not settings.embedded_worker:
+        return None
+
+    from incident_engine.worker.runner import Worker
+
+    worker = Worker(settings)
+
+    async def supervise() -> None:
+        try:
+            await worker.run()
+        except asyncio.CancelledError:  # pragma: no cover - shutdown path
+            raise
+        except Exception:
+            log.exception("worker.embedded_failed")
+
+    task = asyncio.create_task(supervise(), name="embedded-worker")
+    log.info("worker.embedded_started", owner=worker.owner)
+    return EmbeddedWorker(worker, task)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -109,6 +175,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # on a mobile connection. 1 kB floor so tiny JSON responses are not re-encoded
     # for no gain.
     app.add_middleware(SelectiveGZipMiddleware, minimum_size=1024)
+
+    # Inside request_context (so a 429 still carries X-Request-ID) and outside the
+    # routes. Registered here rather than with a decorator to keep the ordering
+    # explicit: middleware added later wraps the ones added earlier.
+    app.middleware("http")(rate_limit_middleware)
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):  # type: ignore[no-untyped-def]

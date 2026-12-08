@@ -507,6 +507,31 @@ class StreamEvent(Base):
     )
 
 
+# ────────────────────────── ops: worker heartbeat (M8) ──────────────────────
+
+
+class WorkerHeartbeat(Base):
+    """A worker's last-known liveness, so something can notice it died.
+
+    The dead-man's switch is the interesting half of observability here: this
+    service's job is to notice when *other* things stop responding, so it is
+    exactly the service whose own silence goes unnoticed. Every worker
+    upserts one row per heartbeat, and `/api/v1/ops/health` reports the age of
+    the newest one.
+    """
+
+    __tablename__ = "worker_heartbeats"
+
+    worker_id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    hostname: Mapped[str | None] = mapped_column(String(200))
+    version: Mapped[str] = mapped_column(String(32), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(TZDateTime, nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(TZDateTime, nullable=False)
+    stats: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+
+
 # ─────────────────────────────── deploys (M7) ───────────────────────────────
 
 DEPLOY_STATUSES = ("started", "succeeded", "failed", "cancelled")

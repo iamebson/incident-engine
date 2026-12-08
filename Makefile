@@ -102,6 +102,14 @@ smoke: ## End-to-end smoke test (real server, real Postgres, real HTTP)
 demo: ## Populated demo instance: embedded Postgres, 90 days of seeded history
 	$(PYTHON) scripts/demo_server.py
 
+.PHONY: drill
+drill: ## Backup/restore drill: dump, restore into a fresh database, verify checksums
+	$(PYTHON) scripts/backup_restore_drill.py --embedded
+
+.PHONY: load-test
+load-test: ## Load test against a running instance (needs --base-url and an API key)
+	$(PYTHON) scripts/load_test.py --help
+
 # ── frontend ─────────────────────────────────────────────────────────────────
 # npm, not pnpm: the frontend is a standalone Vite app with no workspace, so the
 # tool that ships with Node is one less thing to install.

@@ -1,0 +1,97 @@
+# Render blueprint: the zero-cost topology.
+#
+# One Docker web service does everything — API, status page, and the probe loop —
+# because Render's free plan has no background workers. `EMBEDDED_WORKER=true`
+# makes the API process also run the worker; see DEPLOY.md for the paid topology
+# (two services) and why it is better when you can afford it.
+#
+# Secrets are `sync: false`: they are set in the dashboard and never live in git.
+# Everything else is explicit here so the deployment is reproducible from the repo.
+#
+# Deploys are deliberately NOT automatic (`autoDeploy: false`). The CI workflow
+# runs the tests first and then calls this service's deploy hook, so a red build
+# cannot reach production.
+
+services:
+  - type: web
+    name: incident-engine
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: oregon
+    healthCheckPath: /healthz
+    autoDeploy: false
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      # The free tier has no worker service, so the API process runs the loop too.
+      - key: EMBEDDED_WORKER
+        value: "true"
+      # One replica, so the in-process backplane is correct. Two replicas would
+      # need redis here, and this plan does not run two.
+      - key: REALTIME_BACKPLANE
+        value: memory
+      # Rate limiting is shared state as soon as there is more than one process,
+      # and Redis is free at this size.
+      - key: RATE_LIMIT_BACKEND
+        value: redis
+      - key: RATE_LIMIT_REQUESTS
+        value: "600"
+      - key: RATE_LIMIT_PUBLIC_REQUESTS
+        value: "300"
+      # Render terminates TLS and adds X-Forwarded-For. Without this, every visitor
+      # shares one rate-limit bucket (the proxy's address).
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      # Fail closed if the pepper is left at the development default.
+      - key: LOG_LEVEL
+        value: INFO
+      - key: WORKER_VANTAGE
+        value: render
+      # Apply migrations at boot. Safe because there is exactly one instance: with
+      # N replicas, N concurrent `alembic upgrade head` runs would race, which is
+      # why the entrypoint gates this behind a flag at all.
+      - key: RUN_MIGRATIONS
+        value: "1"
+      # ── secrets: set these in the Render dashboard ───────────────────────
+      # DATABASE_URL      Neon pooled connection string, postgresql+asyncpg://
+      # REDIS_URL         Upstash rediss:// URL (TLS)
+      # API_KEY_PEPPER    python -c "import secrets; print(secrets.token_urlsafe(48))"
+      # DEPLOY_WEBHOOK_SECRET  shared secret for the CI deploy webhook
+      # DEADMAN_PING_URL  healthchecks.io ping URL — the only alert that can
+      #                   survive this service dying
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: API_KEY_PEPPER
+        sync: false
+      - key: DEPLOY_WEBHOOK_SECRET
+        sync: false
+      - key: DEADMAN_PING_URL
+        sync: false
+
+# ── Paid topology ────────────────────────────────────────────────────────────
+# On any paid plan, split them: a probe that blocks the API's event loop is a bad
+# trade when you can afford not to make it. Uncomment, set EMBEDDED_WORKER=false
+# on the web service above, and remove `plan: free`.
+#
+#  - type: worker
+#    name: incident-engine-worker
+#    runtime: docker
+#    dockerfilePath: ./Dockerfile
+#    plan: starter
+#    region: oregon
+#    autoDeploy: false
+#    dockerCommand: python -m incident_engine.worker
+#    envVars:
+#      - key: ENVIRONMENT
+#        value: production
+#      - key: EMBEDDED_WORKER
+#        value: "false"
+#      - key: DATABASE_URL
+#        sync: false
+#      - key: API_KEY_PEPPER
+#        sync: false
+#      - key: DEADMAN_PING_URL
+#        sync: false

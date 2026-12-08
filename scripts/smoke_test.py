@@ -106,7 +106,7 @@ def main() -> int:
 
     try:
         # ── 1. PostgreSQL ───────────────────────────────────────────────────
-        print("[1/13] starting embedded PostgreSQL")
+        print("[1/14] starting embedded PostgreSQL")
         import embedded_postgres as ep
 
         server = ep.get_server(workdir / "pgdata", cleanup_mode="delete")
@@ -140,7 +140,7 @@ def main() -> int:
         print(f"  ok   postgres at {admin_dsn.rsplit('/', 1)[0]}")
 
         # ── 2. Migrations ───────────────────────────────────────────────────
-        print("[2/13] alembic upgrade head")
+        print("[2/14] alembic upgrade head")
         result = subprocess.run(
             [sys.executable, "-m", "alembic", "upgrade", "head"],
             cwd=ROOT,
@@ -152,7 +152,7 @@ def main() -> int:
         check("migrations applied", result.returncode == 0, f"exit {result.returncode}")
 
         # ── 3. Partition window ─────────────────────────────────────────────
-        print("[3/13] cli ensure-partitions")
+        print("[3/14] cli ensure-partitions")
         part_log = (workdir / "partitions.txt").open("w", encoding="utf-8")
         result = subprocess.run(
             [sys.executable, "-m", "incident_engine.cli", "ensure-partitions"],
@@ -167,7 +167,7 @@ def main() -> int:
         print(f"       {(workdir / 'partitions.txt').read_text(encoding='utf-8').strip()}")
 
         # ── 4. API key via CLI ──────────────────────────────────────────────
-        print("[4/13] cli create-key")
+        print("[4/14] cli create-key")
         key_file = workdir / "key.txt"
         key_out = key_file.open("w", encoding="utf-8")
         result = subprocess.run(
@@ -185,7 +185,7 @@ def main() -> int:
         auth = {"X-API-Key": api_key}
 
         # ── 5. Server ───────────────────────────────────────────────────────
-        print(f"[5/13] starting uvicorn on :{PORT}")
+        print(f"[5/14] starting uvicorn on :{PORT}")
         api = subprocess.Popen(
             [
                 sys.executable,
@@ -219,7 +219,7 @@ def main() -> int:
             raise RuntimeError("uvicorn never became healthy")
 
         # ── 6. HTTP flow ────────────────────────────────────────────────────
-        print("[6/13] exercising the HTTP API")
+        print("[6/14] exercising the HTTP API")
         status, body = _request(
             "POST",
             "/api/v1/monitors",
@@ -280,7 +280,7 @@ def main() -> int:
         check("openapi docs served", status == 200, str(status))
 
         # ── 7. Worker: the real scheduler → prober → ingest loop ────────────
-        print("[7/13] running one worker batch against the live server")
+        print("[7/14] running one worker batch against the live server")
         status, self_monitor = _request(
             "POST",
             "/api/v1/monitors",
@@ -324,7 +324,7 @@ def main() -> int:
         check("worker stored its own sample", (body or {}).get("total", 0) >= 2, str(body))
 
         # ── 8. Incidents: a failing monitor opens one, end to end ────────────
-        print("[8/13] opening an incident from a failing monitor")
+        print("[8/14] opening an incident from a failing monitor")
         status, _broken = _request(
             "POST",
             "/api/v1/monitors",
@@ -387,7 +387,7 @@ def main() -> int:
         # The pytest suite fakes the transport (MockTransport). This drives the
         # whole path over a real socket with a real signature, which is the part
         # a fake cannot prove.
-        print("[9/13] paging a real HTTP receiver")
+        print("[9/14] paging a real HTTP receiver")
         secret = "smoke-secret"
         receiver = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Receiver)
         threading.Thread(target=receiver.serve_forever, daemon=True).start()
@@ -538,7 +538,7 @@ def main() -> int:
         # test transport buffers whole responses and an infinite stream hangs it.
         # That leaves the HTTP framing untested there, so it is checked here
         # against a real uvicorn process: headers, framing, and replay.
-        print("[10/13] reading the live stream over HTTP")
+        print("[10/14] reading the live stream over HTTP")
         sse_lines: list[str] = []
         stream_request = urllib.request.Request(f"{BASE}/api/v1/public/stream")
         stream_request.add_header("Last-Event-ID", "0")
@@ -585,7 +585,7 @@ def main() -> int:
         # bundle was never built: the API must run without a frontend.
         bundle = ROOT / "web" / "dist" / "index.html"
         if bundle.is_file():
-            print("[11/13] serving the built frontend")
+            print("[11/14] serving the built frontend")
             status, page = _request("GET", "/")
             check("frontend served at /", status == 200, str(status))
             check(
@@ -607,12 +607,12 @@ def main() -> int:
             status, _ = _request("GET", "/not-a-real-page")
             check("unknown page path -> 404", status == 404, str(status))
         else:
-            print("[11/13] web/dist not built; skipping the frontend check")
+            print("[11/14] web/dist not built; skipping the frontend check")
 
         # ── 12. Deploy correlation ──────────────────────────────────────────
         # A signed deploy that fails must open an incident, and the retry-then-
         # succeed sequence must update one deploy row rather than creating two.
-        print("[12/13] correlating a signed deploy with an incident")
+        print("[12/14] correlating a signed deploy with an incident")
 
         def post_deploy(status: str, *, sha: str, run_id: str) -> tuple[int, object]:
             payload = {
@@ -692,8 +692,39 @@ def main() -> int:
             forged_status = error.code
         check("forged deploy signature -> 401", forged_status == 401, str(forged_status))
 
+        # ── 13. Ops health ──────────────────────────────────────────────────
+        # The heartbeat is written by whichever process ran the worker, and read
+        # by the API — so this asserts liveness *across* processes, which is the
+        # only version of it that matters.
+        print("[13/14] reading the deep health check")
+        status, health = _request("GET", "/api/v1/ops/health")
+        health = health if isinstance(health, dict) else {}
+        check("ops health -> 200", status == 200, str(status))
+        check("ops health reports ok", health.get("status") == "ok", str(health.get("status")))
+
+        worker = health.get("worker") or {}
+        check("a worker is alive", worker.get("healthy") is True, str(worker))
+        check("the worker count is positive", int(worker.get("count") or 0) >= 1, str(worker))
+        check(
+            "the heartbeat is fresh",
+            worker.get("newest_heartbeat_age_seconds") is not None
+            and float(worker["newest_heartbeat_age_seconds"]) < 120,
+            str(worker.get("newest_heartbeat_age_seconds")),
+        )
+
+        queues = health.get("queues") or {}
+        check("queue depths are reported", "outbox_pending" in queues, str(queues))
+
+        # It is unauthenticated: it must not become a way to enumerate the fleet.
+        status, raw = _request("GET", "/api/v1/ops/health")
+        check(
+            "ops health leaks no worker identity",
+            isinstance(raw, dict) and "worker_id" not in str(raw) and "hostname" not in str(raw),
+            str(raw)[:200],
+        )
+
         # ── 10. Teardown ────────────────────────────────────────────────────
-        print("[13/13] tearing down")
+        print("[14/14] tearing down")
         check("no failures recorded", not failures)
 
     except Exception as error:

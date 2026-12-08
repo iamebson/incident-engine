@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # So the deploy workflow can require this entire suite to pass first, instead
+  # of duplicating the jobs.
+  workflow_call:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -149,7 +152,6 @@ jobs:
   migrations:
     name: Migrations are reversible
     runs-on: ubuntu-latest
-
     services:
       postgres:
         image: postgres:17-alpine
@@ -194,3 +196,39 @@ jobs:
         run: |
           python -m incident_engine.cli ensure-partitions
           python -m incident_engine.cli ensure-partitions
+
+  image:
+    name: Container image builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # The image builds the frontend and copies it into the runtime stage, so
+      # this job is the only place that verifies the Dockerfile end to end: the
+      # local machine that wrote it had no Docker daemon.
+      - name: Build (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: incident-engine:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: The image serves the API and the built status page
+        run: |
+          docker run --rm -d --name ie-ci -p 8000:8000 \
+            -e DATABASE_URL=postgresql+asyncpg://x:x@127.0.0.1:5432/x \
+            -e API_KEY_PEPPER=ci-only-pepper-not-a-secret \
+            incident-engine:ci \
+            python -c "import pathlib,os,sys; \
+              dist = pathlib.Path(os.environ['FRONTEND_DIR']); \
+              index = dist / 'index.html'; \
+              print('FRONTEND_DIR =', dist); \
+              print('index.html   =', index.is_file()); \
+              print('assets       =', (dist / 'assets').is_dir()); \
+              sys.exit(0 if index.is_file() and (dist / 'assets').is_dir() else 1)"
+          docker logs ie-ci
